@@ -117,17 +117,34 @@ After installation, these commands can run unattended, including from Codex:
 ```sh
 sudo -n /usr/local/sbin/xdp-http-dev smoke
 sudo -n /usr/local/sbin/xdp-http-dev smoke-h2
+sudo -n /usr/local/sbin/xdp-http-dev smoke --xdp /absolute/path/to/candidate
+sudo -n /usr/local/sbin/xdp-http-dev smoke-h2 --xdp /absolute/path/to/candidate
 sudo -n /usr/local/sbin/xdp-http-dev compare --server hfast
 sudo -n /usr/local/sbin/xdp-http-dev peak --help
 ```
 
 `smoke` runs all three protocols (42 cases); `smoke-h2` runs only HTTP/2.
-Both create fresh network namespaces and accept no additional arguments. `compare` and `peak` pass arguments directly to their respective
+Both create fresh network namespaces. By default they use the configured
+checkout's `target/release/xdp-http`. `--xdp` selects an existing executable by
+absolute path, resolves symlinks, and passes it to every protocol/worker case.
+Each case logs the binary's SHA-256 and resolved path to stderr. Keep selected
+binaries immutable for the duration of a suite; the runner does not copy them.
+Fixture scripts still come from the configured checkout. `compare` and `peak`
+pass arguments directly to their respective
 benchmark scripts. The runner uses a fixed PATH and discards caller environment
 overrides, retaining the configured user identity for result-file ownership.
 Changes to project code and release builds take effect immediately; reinstall
 only after moving the repository or changing the runner/configuration itself.
 The stable fixture venv avoids depending on a directory under `/tmp`.
+
+An older installed runner rejects `--xdp`; updating the repository alone does
+not update that root-owned entry point. After reviewing/updating the configured
+checkout, run `sudo python3 scripts/install_dev_runner.py` from that checkout
+to reinstall. Installing from a worktree changes the configured repository;
+select a worktree binary with `--xdp` when you intend to keep existing fixtures.
+Setting `XDP_HTTP_BIN` in the caller environment does not override the installed
+runner's choice. For direct root invocations of `smoke.sh`, the existing
+`XDP_HTTP_BIN` environment option remains available.
 
 To revoke access and remove the installed entry point:
 
@@ -295,6 +312,19 @@ for each received packet. `--zero-copy` controls the NIC-to-UMEM path; it does
 not make the entire application copy-free. Measure performance on your target NIC.
 
 ## Validation
+
+The unprivileged script contracts run in GitHub Actions and locally with:
+
+```sh
+python3 -m unittest discover -s scripts -p 'test_*.py' -v
+python3 -m unittest discover -s benchmarks -p 'test_*.py' -v
+bash -n scripts/smoke.sh
+```
+
+The smoke dispatch tests substitute networking, servers, and client statistics
+while exercising the real shell recursion and statistics checker. They verify
+binary selection and failure propagation; they do not replace the root-run
+AF_XDP protocol tests above.
 
 The original HTTP/1.1 parallel implementation passed 20 Rust tests, Clippy, the release build,
 and four Python tests for smoke-test validation. Tests cover port partitioning,

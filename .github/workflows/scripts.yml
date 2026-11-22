@@ -1,0 +1,23 @@
+name: Script checks
+
+on:
+  push:
+    paths: ['scripts/**', 'benchmarks/**', '.github/workflows/scripts.yml']
+  pull_request:
+    paths: ['scripts/**', 'benchmarks/**', '.github/workflows/scripts.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  scripts:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check runner and smoke contracts (unprivileged)
+        run: python3 -m unittest discover -s scripts -p 'test_*.py' -v
+      - name: Check benchmark scripts
+        run: python3 -m unittest discover -s benchmarks -p 'test_*.py' -v
+      - name: Check smoke shell syntax
+        run: bash -n scripts/smoke.sh
