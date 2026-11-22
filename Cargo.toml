@@ -10,10 +10,18 @@ ctrlc = "3"
 hdrhistogram = "7"
 httparse = "1"
 libc = "0.2"
-smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "socket-tcp"] }
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "socket-tcp", "socket-udp"] }
 xsk-rs = "0.8"
 libxdp-sys = { version = "0.2.4", features = ["use_cc_build", "use_precompiled_bpf"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+ring = "0.17"
+webpki-roots = "1"
 
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[dev-dependencies]
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls", "ring"] }
+rcgen = "0.14"
+tokio = { version = "1", features = ["rt", "net", "time"] }

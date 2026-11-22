@@ -44,7 +44,7 @@ fn destination(packet: &[u8], source: Ipv4Addr, workers: usize) -> Destination {
             {
                 return Destination::Drop;
             }
-            if packet[23] != 6 {
+            if ![6, 17].contains(&packet[23]) {
                 return Destination::Local;
             }
             let port = u16::from_be_bytes([packet[14 + ihl + 2], packet[14 + ihl + 3]]) as usize;
@@ -136,6 +136,18 @@ mod tests {
             assert!(group[ingress].route(p.clone()).is_none());
             assert_eq!(group[owner].receive(), Some(p));
             assert!(group[owner].receive().is_none());
+        }
+    }
+    #[test]
+    fn udp_uses_the_same_port_partition_as_tcp() {
+        let mut group = Dispatch::group(4, SOURCE);
+        for port in 1024..1032 {
+            let owner = (port as usize - FIRST_PORT) % 4;
+            let ingress = (owner + 1) % 4;
+            let mut packet = tcp(port);
+            packet[23] = 17;
+            assert!(group[ingress].route(packet.clone()).is_none());
+            assert_eq!(group[owner].receive(), Some(packet));
         }
     }
     #[test]

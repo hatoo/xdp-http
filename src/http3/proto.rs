@@ -1,0 +1,532 @@
+// Adapted from hatoo/shb (MIT); see LICENSE-shb.
+//! HTTP/3 framing over QUIC streams
+//!
+//! Enough of RFC 9114 to drive a benchmark: open the control and QPACK
+//! streams, put a request on a bidirectional stream, and read the response's
+//! `:status` back. Everything the client is allowed to ignore — push, extra
+//! settings, unknown frames, unknown unidirectional stream types — is skipped
+//! by length rather than modelled.
+
+use anyhow::{Result, bail};
+
+pub use crate::quic::varint::{get_varint, put_varint};
+
+use super::qpack;
+
+// Frame types (RFC 9114 Section 7.2)
+const FRAME_DATA: u64 = 0x00;
+const FRAME_HEADERS: u64 = 0x01;
+const FRAME_SETTINGS: u64 = 0x04;
+const FRAME_GOAWAY: u64 = 0x07;
+
+// Unidirectional stream types (RFC 9114 Section 6.2)
+pub const STREAM_CONTROL: u64 = 0x00;
+pub const STREAM_QPACK_ENCODER: u64 = 0x02;
+pub const STREAM_QPACK_DECODER: u64 = 0x03;
+
+// Error codes (RFC 9114 Section 8.1)
+/// Nothing went wrong; the connection is simply done with
+pub const H3_NO_ERROR: u64 = 0x100;
+/// The request is cancelled: what shb resets a request stream with when
+/// the server has answered before the request had all been sent
+pub const H3_REQUEST_CANCELLED: u64 = 0x10c;
+
+// Settings identifiers
+const SETTINGS_QPACK_MAX_TABLE_CAPACITY: u64 = 0x01;
+const SETTINGS_MAX_FIELD_SECTION_SIZE: u64 = 0x06;
+const SETTINGS_QPACK_BLOCKED_STREAMS: u64 = 0x07;
+
+/// The client's control stream contents: the stream type then SETTINGS
+///
+/// `QPACK_MAX_TABLE_CAPACITY: 0` is what forbids the peer from inserting into
+/// the dynamic table, which in turn lets [`qpack::find_status`] stay stateless
+/// and never block on an unreceived insert.
+pub fn control_stream_prelude() -> Vec<u8> {
+    let mut settings = Vec::new();
+    for (id, value) in [
+        (SETTINGS_QPACK_MAX_TABLE_CAPACITY, 0u64),
+        (SETTINGS_QPACK_BLOCKED_STREAMS, 0),
+        (SETTINGS_MAX_FIELD_SECTION_SIZE, 32768),
+    ] {
+        put_varint(&mut settings, id);
+        put_varint(&mut settings, value);
+    }
+    let mut out = Vec::with_capacity(settings.len() + 8);
+    put_varint(&mut out, STREAM_CONTROL);
+    put_varint(&mut out, FRAME_SETTINGS);
+    put_varint(&mut out, settings.len() as u64);
+    out.extend_from_slice(&settings);
+    out
+}
+
+/// A request: one HEADERS frame, then a DATA frame when there is a body
+pub fn request_bytes(field_section: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(field_section.len() + body.len() + 16);
+    put_varint(&mut out, FRAME_HEADERS);
+    put_varint(&mut out, field_section.len() as u64);
+    out.extend_from_slice(field_section);
+    if !body.is_empty() {
+        put_varint(&mut out, FRAME_DATA);
+        put_varint(&mut out, body.len() as u64);
+        out.extend_from_slice(body);
+    }
+    out
+}
+
+/// Reader for one response stream
+///
+/// Frames may be split across QUIC reads, so whatever is left of a partial
+/// frame is carried over. Response bodies are skipped by length; only the
+/// HEADERS field section is looked at.
+#[derive(Default)]
+pub struct ResponseReader {
+    /// A partial frame header or field section carried over
+    pending: Vec<u8>,
+    /// Bytes still to skip from the frame being read
+    skip: u64,
+    /// Status from the first HEADERS frame (0 = not seen yet)
+    status: u16,
+    body: u64,
+    length: Option<u64>,
+    trailers: bool,
+}
+
+impl ResponseReader {
+    pub fn complete(&self) -> bool {
+        (200..600).contains(&self.status)
+            && self.skip == 0
+            && self.pending.is_empty()
+            && self.length.is_none_or(|n| n == self.body)
+    }
+    pub fn status(&self) -> u16 {
+        self.status
+    }
+
+    /// Consume stream data
+    pub fn feed(&mut self, data: &[u8]) -> Result<()> {
+        if self.pending.is_empty() {
+            let used = self.run(data)?;
+            if used < data.len() {
+                self.pending.extend_from_slice(&data[used..]);
+            }
+            return Ok(());
+        }
+        let mut buf = std::mem::take(&mut self.pending);
+        buf.extend_from_slice(data);
+        let result = self.run(&buf);
+        match result {
+            Ok(used) => {
+                buf.drain(..used);
+                self.pending = buf;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn run(&mut self, buf: &[u8]) -> Result<usize> {
+        let mut pos = 0;
+        loop {
+            if self.skip > 0 {
+                let take = self.skip.min((buf.len() - pos) as u64);
+                pos += take as usize;
+                self.skip -= take;
+                if self.skip > 0 {
+                    return Ok(pos);
+                }
+            }
+            let Some((kind, n1)) = get_varint(&buf[pos..]) else {
+                return Ok(pos);
+            };
+            let Some((len, n2)) = get_varint(&buf[pos + n1..]) else {
+                return Ok(pos);
+            };
+            let header_len = n1 + n2;
+            if kind == FRAME_HEADERS {
+                if len > 32768 {
+                    bail!("HTTP/3 headers too large");
+                }
+                let end = pos + header_len + len as usize;
+                if buf.len() < end {
+                    // Wait for the whole field section: decoding it in pieces
+                    // would mean keeping QPACK state across reads
+                    return Ok(pos);
+                }
+                let section = &buf[pos + header_len..end];
+                // A section with no `:status` is trailers, and a 1xx is
+                // informational and precedes the real response (RFC 9110
+                // Section 15.2); neither is the status this request gets
+                // answered with
+                let (status, length) = qpack::decode_response(section)?;
+                match (self.status, status) {
+                    (0, Some(code)) if (100..200).contains(&code) && code != 101 => {}
+                    (0, Some(code)) if (200..600).contains(&code) => {
+                        self.status = code;
+                        self.length = if code == 304 { Some(0) } else { length };
+                    }
+                    (200..=599, None) if !self.trailers => self.trailers = true,
+                    _ => bail!("invalid HTTP/3 response headers"),
+                }
+                pos = end;
+                continue;
+            }
+            if kind == FRAME_DATA {
+                if self.status == 0 || self.trailers {
+                    bail!("DATA outside response body");
+                }
+                self.body = self
+                    .body
+                    .checked_add(len)
+                    .ok_or_else(|| anyhow::anyhow!("body length overflow"))?;
+                if self.length.is_some_and(|n| self.body > n)
+                    || ([204, 304].contains(&self.status) && len != 0)
+                {
+                    bail!("invalid body length");
+                }
+            } else if [2, 3, 4, 5, 6, 7, 8, 9, 13].contains(&kind) {
+                bail!("unexpected response frame");
+            }
+            if kind == FRAME_GOAWAY && len > 1 << 20 {
+                bail!("oversized GOAWAY");
+            }
+            // DATA and anything else the client may ignore: skip by length
+            pos += header_len;
+            self.skip = len;
+        }
+    }
+}
+
+/// Reader for a peer-opened unidirectional stream
+///
+/// The only thing worth acting on is a GOAWAY on the control stream; QPACK
+/// encoder and decoder streams stay empty because neither side may insert, and
+/// unknown stream types must be discarded.
+#[derive(Default)]
+pub struct UniReader {
+    kind: Option<u64>,
+    pending: Vec<u8>,
+    skip: u64,
+    /// The stream id a GOAWAY carried: requests on that stream and above
+    /// were never processed (RFC 9114 Section 5.2)
+    pub goaway: Option<u64>,
+    settings_seen: bool,
+}
+
+impl UniReader {
+    pub fn kind(&self) -> Option<u64> {
+        self.kind
+    }
+    pub fn critical(&self) -> bool {
+        matches!(
+            self.kind,
+            Some(STREAM_CONTROL | STREAM_QPACK_ENCODER | STREAM_QPACK_DECODER)
+        )
+    }
+
+    pub fn feed(&mut self, data: &[u8]) -> Result<()> {
+        self.pending.extend_from_slice(data);
+        let mut pos = 0;
+        if self.kind.is_none() {
+            let Some((kind, n)) = get_varint(&self.pending) else {
+                return Ok(());
+            };
+            self.kind = Some(kind);
+            pos = n;
+        }
+        if self.kind == Some(1) {
+            bail!("unsolicited server push");
+        }
+        if self.kind == Some(STREAM_QPACK_ENCODER) && self.pending[pos..].iter().any(|&b| b != 0x20)
+        {
+            bail!("QPACK encoder instruction with zero table capacity");
+        }
+        if self.kind != Some(STREAM_CONTROL) {
+            // Decoder notifications and unknown stream types are discarded.
+            self.pending.clear();
+            return Ok(());
+        }
+        loop {
+            if self.skip > 0 {
+                let take = self.skip.min((self.pending.len() - pos) as u64);
+                pos += take as usize;
+                self.skip -= take;
+                if self.skip > 0 {
+                    break;
+                }
+            }
+            let Some((kind, n1)) = get_varint(&self.pending[pos..]) else {
+                break;
+            };
+            let Some((len, n2)) = get_varint(&self.pending[pos + n1..]) else {
+                break;
+            };
+            if !self.settings_seen && kind != FRAME_SETTINGS {
+                bail!("control stream must start with SETTINGS");
+            }
+            if kind == FRAME_SETTINGS {
+                if self.settings_seen || len > 32768 {
+                    bail!("duplicate or oversized SETTINGS");
+                }
+                let start = pos + n1 + n2;
+                let Some(payload) = self.pending.get(start..start + len as usize) else {
+                    break;
+                };
+                let mut i = 0;
+                let mut seen = std::collections::BTreeSet::new();
+                while i < payload.len() {
+                    let (key, n) = get_varint(&payload[i..])
+                        .ok_or_else(|| anyhow::anyhow!("truncated setting"))?;
+                    i += n;
+                    let (_, n) = get_varint(&payload[i..])
+                        .ok_or_else(|| anyhow::anyhow!("truncated setting value"))?;
+                    i += n;
+                    if !seen.insert(key) || (2..=5).contains(&key) {
+                        bail!("duplicate or reserved setting");
+                    }
+                }
+                self.settings_seen = true;
+                pos = start + payload.len();
+                continue;
+            }
+            if [0, 1, 2, 3, 5, 6, 8, 9, 13].contains(&kind) {
+                bail!("unexpected control frame");
+            }
+            if kind == FRAME_GOAWAY {
+                // The payload is one stream id (RFC 9114 Section 7.2.6), so
+                // it is read whole rather than skipped: which requests can
+                // be sent again depends on it
+                if len > 8 {
+                    bail!("GOAWAY longer than a stream id");
+                }
+                let start = pos + n1 + n2;
+                let Some(payload) = self.pending.get(start..start + len as usize) else {
+                    break;
+                };
+                let Some((id, n)) = get_varint(payload) else {
+                    bail!("GOAWAY without a stream id");
+                };
+                if id & 3 != 0 {
+                    bail!("GOAWAY must name a client bidirectional stream");
+                }
+                if n != payload.len() {
+                    bail!("GOAWAY with trailing bytes");
+                }
+                // A later GOAWAY may only lower the id (RFC 9114 Section 5.2)
+                if self.goaway.is_some_and(|prev| id > prev) {
+                    bail!("GOAWAY raised its stream id");
+                }
+                self.goaway = Some(id);
+                pos = start + payload.len();
+                continue;
+            }
+            pos += n1 + n2;
+            self.skip = len;
+        }
+        self.pending.drain(..pos);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn varint(value: u64) -> Vec<u8> {
+        let mut v = Vec::new();
+        put_varint(&mut v, value);
+        v
+    }
+
+    fn frame(kind: u64, payload: &[u8]) -> Vec<u8> {
+        let mut v = varint(kind);
+        v.extend_from_slice(&varint(payload.len() as u64));
+        v.extend_from_slice(payload);
+        v
+    }
+
+    /// The worked examples from RFC 9000 Appendix A.1, so the codec is checked
+    /// against the spec rather than against itself
+
+    #[test]
+    fn control_prelude_disables_the_dynamic_table() {
+        let out = control_stream_prelude();
+        assert_eq!(out[0], 0x00, "control stream type");
+        assert_eq!(out[1], 0x04, "SETTINGS frame");
+        // QPACK_MAX_TABLE_CAPACITY = 0 is the first setting
+        assert_eq!(&out[3..5], &[0x01, 0x00]);
+    }
+
+    /// The request framing from RFC 9114 Section 7.2, asserted as bytes
+    #[test]
+    fn request_framing_matches_the_spec() {
+        // HEADERS (type 0x01) carrying the field section, and nothing else
+        // when there is no body
+        assert_eq!(request_bytes(&[0xaa, 0xbb], b""), [0x01, 0x02, 0xaa, 0xbb]);
+        // With a body, a DATA frame (type 0x00) follows
+        assert_eq!(
+            request_bytes(&[0xaa], b"hi"),
+            [0x01, 0x01, 0xaa, 0x00, 0x02, b'h', b'i']
+        );
+        // A field section too long for a one-byte varint length
+        let big = vec![0u8; 100];
+        let out = request_bytes(&big, b"");
+        assert_eq!(&out[..3], &[0x01, 0x40, 100], "two-byte varint length");
+        assert_eq!(out.len(), 3 + 100);
+    }
+
+    #[test]
+    fn headers_then_data_yields_the_status() {
+        let mut r = ResponseReader::default();
+        let mut stream = frame(FRAME_HEADERS, &[0x00, 0x00, 0xc0 | 25]);
+        stream.extend_from_slice(&frame(FRAME_DATA, b"hello world!!"));
+        r.feed(&stream).unwrap();
+        assert_eq!(r.status(), 200);
+    }
+
+    #[test]
+    fn split_at_every_offset() {
+        let mut stream = frame(FRAME_HEADERS, &[0x00, 0x00, 0xc0 | 27]);
+        stream.extend_from_slice(&frame(FRAME_DATA, b"body"));
+        for split in 1..stream.len() {
+            let mut r = ResponseReader::default();
+            r.feed(&stream[..split]).unwrap();
+            r.feed(&stream[split..]).unwrap();
+            assert_eq!(r.status(), 404, "split at {split}");
+        }
+    }
+
+    #[test]
+    fn unknown_frames_are_skipped() {
+        let mut r = ResponseReader::default();
+        let mut stream = frame(0x21, b"grease");
+        stream.extend_from_slice(&frame(FRAME_HEADERS, &[0x00, 0x00, 0xc0 | 25]));
+        stream.extend_from_slice(&frame(0x1f * 3 + 0x21, b"more grease"));
+        r.feed(&stream).unwrap();
+        assert_eq!(r.status(), 200);
+    }
+
+    /// A 103 Early Hints arrives as its own HEADERS frame before the real
+    /// response; taking it as the answer is what www.twitch.tv exposed
+    #[test]
+    fn interim_responses_do_not_become_the_status() {
+        let mut r = ResponseReader::default();
+        // Static index 24 is ":status 103", 25 is ":status 200"
+        let mut stream = frame(FRAME_HEADERS, &[0x00, 0x00, 0xc0 | 24]);
+        stream.extend_from_slice(&frame(FRAME_HEADERS, &[0x00, 0x00, 0xc0 | 25]));
+        stream.extend_from_slice(&frame(FRAME_DATA, b"body"));
+        r.feed(&stream).unwrap();
+        assert_eq!(r.status(), 200);
+    }
+
+    /// The same exchange, but delivered one byte at a time
+    #[test]
+    fn interim_response_split_at_every_offset() {
+        let mut stream = frame(FRAME_HEADERS, &[0x00, 0x00, 0xc0 | 24]);
+        stream.extend_from_slice(&frame(FRAME_HEADERS, &[0x00, 0x00, 0xc0 | 27]));
+        for split in 1..stream.len() {
+            let mut r = ResponseReader::default();
+            r.feed(&stream[..split]).unwrap();
+            r.feed(&stream[split..]).unwrap();
+            assert_eq!(r.status(), 404, "split at {split}");
+        }
+    }
+
+    #[test]
+    fn trailers_do_not_overwrite_the_status() {
+        let mut r = ResponseReader::default();
+        let mut stream = frame(FRAME_HEADERS, &[0x00, 0x00, 0xc0 | 25]);
+        stream.extend_from_slice(&frame(FRAME_DATA, b"x"));
+        // A trailer section with no :status must not be an error
+        let mut trailers = vec![0x00u8, 0x00];
+        trailers.extend_from_slice(&[0x20 | 3, b'a', b'b', b'c', 0x01, b'1']);
+        stream.extend_from_slice(&frame(FRAME_HEADERS, &trailers));
+        r.feed(&stream).unwrap();
+        assert_eq!(r.status(), 200);
+    }
+
+    #[test]
+    fn literal_huffman_status_survives_every_fragment_and_trailers() {
+        let early = frame(FRAME_HEADERS, b"\0\0\x3d\xb8\x84\x8d\x36\xa3\x82\x08\x19");
+        let final_headers = frame(
+            FRAME_HEADERS,
+            b"\0\0\x2d\xb8\x84\x8d\x36\xa3\x83\x6c\x0c\xff",
+        );
+        let mut stream = early.clone();
+        stream.extend_from_slice(&final_headers);
+        stream.extend(frame(FRAME_DATA, b"body"));
+        // Huffman "status" without the colon is an ordinary trailer.
+        stream.extend(frame(FRAME_HEADERS, b"\0\0\x2c\x42\x46\x9b\x51\x03103"));
+        let boundary = early.len() + final_headers.len();
+        for split in 0..=stream.len() {
+            let mut r = ResponseReader::default();
+            r.feed(&stream[..split]).unwrap();
+            assert_eq!(
+                r.status(),
+                if split < boundary { 0 } else { 503 },
+                "split {split}"
+            );
+            r.feed(&stream[split..]).unwrap();
+            assert_eq!(r.status(), 503, "split {split}");
+            assert!(r.pending.is_empty());
+        }
+        let mut r = ResponseReader::default();
+        for (pos, byte) in stream.iter().enumerate() {
+            r.feed(std::slice::from_ref(byte)).unwrap();
+            assert_eq!(r.status(), if pos + 1 < boundary { 0 } else { 503 });
+        }
+    }
+
+    #[test]
+    fn a_large_body_is_skipped_across_reads() {
+        let mut r = ResponseReader::default();
+        let body = vec![b'x'; 100_000];
+        let mut stream = frame(FRAME_HEADERS, &[0x00, 0x00, 0xc0 | 25]);
+        stream.extend_from_slice(&frame(FRAME_DATA, &body));
+        for chunk in stream.chunks(1500) {
+            r.feed(chunk).unwrap();
+        }
+        assert_eq!(r.status(), 200);
+    }
+
+    #[test]
+    fn control_stream_goaway_is_noticed() {
+        let mut u = UniReader::default();
+        let mut data = varint(STREAM_CONTROL);
+        data.extend_from_slice(&frame(FRAME_SETTINGS, &[0x01, 0x00]));
+        assert_eq!(u.goaway, None);
+        u.feed(&data).unwrap();
+        assert_eq!(u.goaway, None);
+        u.feed(&frame(FRAME_GOAWAY, &varint(0))).unwrap();
+        assert_eq!(u.goaway, Some(0));
+    }
+
+    /// The id says which requests the server never started on, so it has
+    /// to survive arriving a byte at a time; and it may only go down
+    #[test]
+    fn goaway_carries_the_first_unprocessed_stream() {
+        let mut stream = varint(STREAM_CONTROL);
+        stream.extend_from_slice(&frame(FRAME_SETTINGS, &[]));
+        stream.extend_from_slice(&frame(FRAME_GOAWAY, &varint(80)));
+        for split in 1..stream.len() {
+            let mut u = UniReader::default();
+            u.feed(&stream[..split]).unwrap();
+            u.feed(&stream[split..]).unwrap();
+            assert_eq!(u.goaway, Some(80), "split at {split}");
+        }
+        let mut u = UniReader::default();
+        u.feed(&stream).unwrap();
+        u.feed(&frame(FRAME_GOAWAY, &varint(40))).unwrap();
+        assert_eq!(u.goaway, Some(40), "lowered");
+        assert!(u.feed(&frame(FRAME_GOAWAY, &varint(44))).is_err(), "raised");
+    }
+
+    #[test]
+    fn qpack_streams_are_discarded() {
+        let mut u = UniReader::default();
+        u.feed(&varint(STREAM_QPACK_ENCODER)).unwrap();
+        u.feed(&[0x20]).unwrap();
+        assert_eq!(u.goaway, None);
+        assert!(u.pending.is_empty());
+        assert!(u.feed(b"invalid insertion").is_err());
+    }
+}

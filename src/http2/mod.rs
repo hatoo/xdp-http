@@ -2,7 +2,7 @@
 //! kernel TCP sockets. Framing and stream lifecycle are adapted from shb's
 //! approach; HPACK/status helpers retain its MIT notice in LICENSE-shb.
 pub mod hpack;
-mod status;
+pub(crate) mod status;
 
 use crate::Stats;
 use anyhow::{Result, bail, ensure};

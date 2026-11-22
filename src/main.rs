@@ -2,14 +2,17 @@ mod device;
 mod dispatch;
 mod http;
 mod http2;
+mod http3;
 mod parallel;
+mod quic;
+mod tls;
 
 use anyhow::{Context, Result, ensure};
 use clap::Parser;
 use hdrhistogram::Histogram;
 use smoltcp::{
     iface::{Config, Interface, SocketHandle, SocketSet},
-    socket::tcp,
+    socket::{tcp, udp},
     time::Instant as NetInstant,
     wire::{EthernetAddress, IpAddress, IpCidr},
 };
@@ -25,9 +28,10 @@ use std::{
 use libxdp_sys as _;
 
 #[derive(Parser, Debug)]
+#[command(group(clap::ArgGroup::new("multiplexed").args(["http2", "http3"])))]
 #[command(
     version,
-    about = "HTTP/1.1 and HTTP/2 load generator over AF_XDP + smoltcp (Linux, IPv4)"
+    about = "HTTP/1.1, HTTP/2 and HTTP/3 load generator over AF_XDP + smoltcp (Linux, IPv4)"
 )]
 struct Args {
     #[arg(long)]
@@ -38,7 +42,7 @@ struct Args {
     /// Destination IPv4 address (DNS is not performed)
     #[arg(long)]
     target: Ipv4Addr,
-    #[arg(long, default_value_t = 80)]
+    #[arg(long, default_value = "80", default_value_if("http3", "true", "443"))]
     port: u16,
     #[arg(long)]
     gateway: Option<Ipv4Addr>,
@@ -66,13 +70,22 @@ struct Args {
     native: bool,
     #[arg(long, requires = "native")]
     zero_copy: bool,
-    #[arg(long, conflicts_with = "http2")]
+    #[arg(long, conflicts_with_all = ["http2", "http3"])]
     no_keepalive: bool,
     /// Use cleartext HTTP/2 prior knowledge (h2c), without HTTP/1.1 upgrade
     #[arg(long)]
     http2: bool,
-    /// Maximum concurrent HTTP/2 streams per TCP connection
-    #[arg(short = 'p', long, requires = "http2", default_value_t = 32, value_parser = clap::value_parser!(u16).range(1..=4096))]
+    /// Use HTTP/3 over QUIC v1 (UDP + TLS 1.3)
+    #[arg(long, conflicts_with = "http2")]
+    http3: bool,
+    /// Skip certificate chain/name verification for an HTTP/3 test server
+    #[arg(long, requires = "http3")]
+    insecure: bool,
+    /// TLS server name; defaults to --host without its port, or --target
+    #[arg(long, requires = "http3")]
+    server_name: Option<String>,
+    /// Maximum concurrent HTTP/2 or HTTP/3 streams per connection
+    #[arg(short = 'p', long, requires = "multiplexed", default_value_t = 32, value_parser = clap::value_parser!(u16).range(1..=4096))]
     parallel: u16,
 }
 struct Connection {
@@ -394,13 +407,21 @@ impl Worker {
         let mut sockets = SocketSet::new(vec![]);
         let mut connections = Vec::new();
         for _ in 0..connection_count(args.connections, args.threads, id) {
-            let mut socket = tcp::Socket::new(
-                tcp::SocketBuffer::new(vec![0; 65536]),
-                tcp::SocketBuffer::new(vec![0; 16384]),
-            );
-            socket.set_nagle_enabled(false);
+            let handle = if args.http3 {
+                sockets.add(udp::Socket::new(
+                    udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0; 65536]),
+                    udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0; 65536]),
+                ))
+            } else {
+                let mut socket = tcp::Socket::new(
+                    tcp::SocketBuffer::new(vec![0; 65536]),
+                    tcp::SocketBuffer::new(vec![0; 16384]),
+                );
+                socket.set_nagle_enabled(false);
+                sockets.add(socket)
+            };
             connections.push(Connection {
-                handle: sockets.add(socket),
+                handle,
                 port: None,
                 connected_at: epoch,
                 started: None,
@@ -426,6 +447,9 @@ impl Worker {
         epoch: Instant,
         completion: &mut parallel::Completion<'_>,
     ) -> Result<Report> {
+        if args.http3 {
+            return http3::run_worker(self, args, stopped, epoch, completion);
+        }
         let Self {
             id,
             mut device,
@@ -670,10 +694,18 @@ mod tests {
         let args = Args::try_parse_from(base.into_iter().chain(["--http2", "-p", "16"])).unwrap();
         assert!(args.http2);
         assert_eq!(args.parallel, 16);
+        let args =
+            Args::try_parse_from(base.into_iter().chain(["--http3", "--insecure", "-p", "8"]))
+                .unwrap();
+        assert!(args.http3 && args.insecure);
+        assert_eq!((args.parallel, args.port), (8, 443));
         for tail in [
             vec!["-p", "32"],
             vec!["--http2", "--no-keepalive"],
             vec!["--http2", "-p", "0"],
+            vec!["--http3", "--http2"],
+            vec!["--http3", "--no-keepalive"],
+            vec!["--insecure"],
         ] {
             assert!(Args::try_parse_from(base.into_iter().chain(tail)).is_err());
         }

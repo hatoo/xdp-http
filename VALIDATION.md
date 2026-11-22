@@ -203,3 +203,55 @@ WINDOW_UPDATE handling over smoltcp/AF_XDP. The two-worker case forwarded
 after the one-second request-start interval (elapsed 1.637 and 1.582 seconds),
 with zero timeouts. The error messages in `/truncated`, `/reset`, and `/stall`
 are expected because those cases deliberately complete no valid responses.
+
+## HTTP/3 implementation and AF_XDP validation (2026-11-22)
+
+The local QUIC and QPACK implementation is adapted from shb commit
+`e62fec25144ebb96ca3e25982025cb55f74160d1`, with retained MIT notices and
+transport regression tests. Production dependencies add rustls/ring and
+webpki-roots; Quinn and Tokio are test-only. UDP goes through smoltcp and
+AF_XDP, with software dispatch by destination port across workers.
+
+Verification:
+
+- 292 default Rust tests passed; four external-fixture tests are ignored by
+  default. The hyper-h2 and aioquic interoperability tests were also run
+  explicitly. The two inherited external-server QUIC tests remain opt-in.
+- Independent Quinn transport tests pass with lost, reordered and duplicate
+  receive-credit grants. They verify received byte contents across many
+  receive windows, in addition to local packet/framing regression tests.
+- Independent aioquic 1.3.0 loopback tests pass with four concurrent streams:
+  ordinary responses, informational headers, trailers, 2 MiB bodies,
+  truncated responses, reset and stall. The self-signed fixture certificate
+  is rejected when verification is enabled, before any request starts.
+  aioquic's high-level response API lacks informational-response state, so
+  only the fixture's 103 HEADERS frame is explicitly encoded on a QUIC stream.
+- Root integration ran autonomously with the installed development runner:
+  `sudo -n /usr/local/sbin/xdp-http-dev smoke`. All 42 cases passed:
+  12 HTTP/1.1, 16 HTTP/2 and 14 HTTP/3. Thus HTTP/1.1 and H2 were also checked
+  again after the UDP and worker changes.
+
+The HTTP/3 cases used four request streams per connection, generic/SKB + copy
+mode, and one or two workers. Successful cases use a five-second request
+timeout to allow large encrypted responses from the Python fixture to drain;
+error cases retain the one-second timeout. Request starts stop after one second.
+
+| H3 case | 1 worker: completed / errors | 2 workers: completed / errors |
+| --- | ---: | ---: |
+| `/` | 4,722 / 0 | 4,896 / 0 |
+| `/interim` | 4,508 / 0 | 4,782 / 0 |
+| `/trailers` | 4,469 / 0 | 4,568 / 0 |
+| `/large` | 16 / 0 | 16 / 0 |
+| `/truncated` | 0 / 4,795 | 0 / 4,626 |
+| `/reset` | 0 / 5,445 | 0 / 5,751 |
+| `/stall` | 0 / 8 | 0 / 8 |
+
+All H3 cases reported zero connection errors and dispatch drops. All started
+requests were accounted for as completions or errors; only the stall cases
+reported timeouts (eight each). Both workers made progress. The full local
+log is retained at `target/h3-validation/smoke.log` (ignored build artifacts).
+
+These are correctness tests against independent Python servers, not maximum
+throughput measurements. HTTP/3 performance against hfast, physical NICs,
+native XDP and zero-copy have not been benchmarked. See README.md for the
+supported benchmark subset and certificate/latency/byte-count semantics.
