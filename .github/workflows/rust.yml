@@ -1,0 +1,62 @@
+name: Rust and AF_XDP
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-and-af-xdp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install native build and network-test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libclang-dev libelf-dev zlib1g-dev iproute2 ethtool python3-venv
+          python -m venv .venv
+          .venv/bin/python -m pip install -r scripts/h2-requirements.txt -r scripts/h3-requirements.txt
+      - name: Formatting and strict lint
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+      - name: Debug and optimized correctness tests
+        run: |
+          cargo test --locked
+          cargo test --locked --release
+      - name: Independent HTTP/2 and HTTP/3 interoperability
+        run: |
+          XDP_HTTP_H2_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release hyper_h2_interoperability -- --ignored --nocapture
+          XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release aioquic_interoperability -- --ignored --nocapture
+      - name: Build and identify the smoke-test binary
+        run: |
+          cargo build --locked --release
+          mkdir -p ci-results
+          git rev-parse HEAD | tee ci-results/revision.txt
+          rustc -Vv | tee ci-results/rustc.txt
+          uname -a | tee ci-results/kernel.txt
+          sha256sum target/release/xdp-http | tee ci-results/sha256.txt
+      - name: AF_XDP H1, H2 and H3 in fresh namespaces
+        run: |
+          set -o pipefail
+          sudo env XDP_HTTP_BIN="$PWD/target/release/xdp-http" \
+            XDP_HTTP_H2_PYTHON="$PWD/.venv/bin/python" \
+            XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" \
+            unshare --net bash scripts/smoke.sh 2>&1 | tee ci-results/af-xdp-smoke.log
+          sha256sum --check ci-results/sha256.txt
+      - name: Preserve candidate identity and native test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: af-xdp-${{ github.sha }}
+          path: ci-results/
+          if-no-files-found: warn
