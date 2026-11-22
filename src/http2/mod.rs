@@ -3,14 +3,13 @@
 //! approach; HPACK/status helpers retain its MIT notice in LICENSE-shb.
 pub mod hpack;
 pub(crate) mod status;
+mod streams;
 
 use crate::Stats;
 use anyhow::{Result, bail, ensure};
 use hdrhistogram::Histogram;
-use std::{
-    collections::BTreeMap,
-    time::{Duration, Instant},
-};
+use std::time::{Duration, Instant};
+use streams::Streams;
 
 const MAX_FRAME: usize = 16384;
 const MAX_HEADERS: usize = 32768;
@@ -33,7 +32,7 @@ pub struct Client {
     input: Vec<u8>,
     output: Vec<u8>,
     sent: usize,
-    streams: BTreeMap<u32, Stream>,
+    streams: Streams<Stream>,
     next: u32,
     max_streams: u32,
     ready: bool,
@@ -50,7 +49,7 @@ impl Client {
             input: Vec::new(),
             output: PREFACE.to_vec(),
             sent: 0,
-            streams: BTreeMap::new(),
+            streams: Streams::new(),
             next: 1,
             max_streams: u32::MAX,
             ready: false,
@@ -153,11 +152,11 @@ impl Client {
         // IDs and start times increase together. Once the oldest remaining
         // stream is not due, no newer request can be due either. Completed or
         // reset streams have already been removed, including out-of-order ones.
-        while let Some((&id, stream)) = self.streams.first_key_value() {
+        while let Some((id, stream)) = self.streams.first() {
             if now.duration_since(stream.started) < timeout {
                 break;
             }
-            self.streams.pop_first();
+            self.streams.remove(id);
             stats.errors += 1;
             stats.timeouts += 1;
             if self.output.len() + 13 <= MAX_OUTPUT {
@@ -237,7 +236,7 @@ impl Client {
         stats: &mut Stats,
         hist: &mut Histogram<u64>,
     ) -> Result<()> {
-        if let Some(s) = self.streams.remove(&id) {
+        if let Some(s) = self.streams.remove(id) {
             if let Some(status) = s.status.filter(|_| s.length.is_none_or(|n| n == s.body)) {
                 stats.completed += 1;
                 stats.statuses[(status as usize / 100).min(5)] += 1;
@@ -259,7 +258,7 @@ impl Client {
         hist: &mut Histogram<u64>,
     ) -> Result<()> {
         let (status, length) = hpack::decode_response(block)?;
-        if let Some(s) = self.streams.get_mut(&stream) {
+        if let Some(s) = self.streams.get_mut(stream) {
             match (s.status, status) {
                 (None, Some(code)) if (100..200).contains(&code) => {
                     ensure!(code != 101 && !end, "invalid informational response")
@@ -299,7 +298,7 @@ impl Client {
         match kind {
             0 => {
                 let body = unpad(payload, flags)?;
-                if let Some(s) = self.streams.get_mut(&id) {
+                if let Some(s) = self.streams.get_mut(id) {
                     ensure!(s.status.is_some(), "DATA before final response headers");
                     ensure!(
                         s.status != Some(204) && s.status != Some(304) || body.is_empty(),
@@ -364,7 +363,7 @@ impl Client {
             }
             3 => {
                 ensure!(payload.len() == 4, "invalid RST_STREAM");
-                if self.streams.remove(&id).is_some() {
+                if self.streams.remove(id).is_some() {
                     stats.errors += 1;
                 }
             }
@@ -410,15 +409,7 @@ impl Client {
                 ensure!(payload.len() >= 8, "invalid GOAWAY");
                 let last = u32::from_be_bytes(payload[..4].try_into().unwrap()) & 0x7fff_ffff;
                 self.goaway = true;
-                let rejected: Vec<_> = self
-                    .streams
-                    .range((last + 1)..)
-                    .map(|(&id, _)| id)
-                    .collect();
-                for id in rejected {
-                    self.streams.remove(&id);
-                    stats.errors += 1;
-                }
+                stats.errors += self.streams.remove_after(last) as u64;
             }
             8 => {
                 ensure!(payload.len() == 4, "invalid WINDOW_UPDATE");

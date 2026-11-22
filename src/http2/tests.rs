@@ -102,6 +102,85 @@ fn expiration_tracks_oldest_live_stream_after_out_of_order_completion() {
 }
 
 #[test]
+fn sparse_replacements_keep_exact_bodies_samples_resets_and_timeout() {
+    let mut t = Test::new(32);
+    let block = hpack::encode_request("GET", "http", "host", "/", &[], 0);
+    let mut first = 3;
+    let mut completed = 0;
+    let mut resets = 0;
+    for round in 0..100 {
+        t.now += Duration::from_millis(1);
+        // Stream 1 stays open across thousands of IDs. Respond in reverse order,
+        // with a reset hole and both partial and complete content-length bodies.
+        for id in (first..first + 62).step_by(2).rev() {
+            if id == first && round % 2 == 0 {
+                t.feed(&frame(3, 0, id, &7u32.to_be_bytes())).unwrap();
+                t.feed(&frame(3, 0, id, &7u32.to_be_bytes())).unwrap();
+                resets += 1;
+            } else {
+                t.feed(&frame(1, 4, id, b"\x88\x0f\x0d\x0213")).unwrap();
+                t.feed(&frame(0, 0, id, b"hello")).unwrap();
+                assert_eq!(t.stats.completed, completed);
+                t.feed(&frame(0, 1, id, b" world!!")).unwrap();
+                completed += 1;
+                // A late duplicate completion must not add a sample.
+                t.feed(&frame(0, 1, id, b" world!!")).unwrap();
+            }
+        }
+        assert_eq!(t.c.active(), 1);
+        assert_eq!(t.stats.completed, completed);
+        assert_eq!(t.hist.len(), completed);
+        assert_eq!(t.stats.statuses[2], completed);
+        assert_eq!(t.stats.errors, resets);
+        t.c.expire(t.now, Duration::from_secs(1), &mut t.stats);
+        assert_eq!(t.stats.timeouts, 0);
+        if round != 99 {
+            t.clear();
+            first = t.c.next;
+            t.c.start(&block, 32, t.now, &mut t.stats);
+            t.clear();
+        }
+    }
+    assert_eq!(t.hist.min(), 1000);
+    assert_eq!(t.hist.max(), 1000);
+    t.now += Duration::from_secs(1);
+    t.c.expire(t.now, Duration::from_secs(1), &mut t.stats);
+    assert_eq!(t.stats.timeouts, 1);
+    assert_eq!(t.stats.errors, resets + 1);
+    assert_eq!(t.stats.started, completed + resets + 1);
+    assert_eq!(t.c.active(), 0);
+    t.feed(&frame(1, 5, 1, &[0x88])).unwrap();
+    t.c.fail(&mut t.stats);
+    assert_eq!(t.stats.completed, completed);
+    assert_eq!(t.hist.len(), completed);
+    assert_eq!(t.stats.errors, resets + 1);
+}
+
+#[test]
+fn sparse_goaway_and_stream_id_exhaustion_preserve_accounting() {
+    let mut t = Test::new(2);
+    let block = hpack::encode_request("GET", "http", "host", "/", &[], 0);
+    t.c.next = 0x7fff_fffd;
+    t.c.start(&block, 32, t.now, &mut t.stats);
+    assert_eq!(t.c.active(), 4);
+    assert_eq!(t.stats.started, 4);
+    assert!(t.c.retired());
+    t.clear();
+    t.c.start(&block, 32, t.now, &mut t.stats);
+    assert_eq!(t.stats.started, 4);
+    t.feed(&frame(1, 5, 3, &[0x88])).unwrap();
+    t.feed(&frame(7, 0, 0, &[0x7f, 0xff, 0xff, 0xfd, 0, 0, 0, 0]))
+        .unwrap();
+    assert_eq!((t.stats.errors, t.c.active()), (1, 2));
+    t.feed(&frame(1, 5, 0x7fff_ffff, &[0x88])).unwrap();
+    assert_eq!(t.stats.completed, 1);
+    t.feed(&frame(1, 5, 0x7fff_fffd, &[0x88])).unwrap();
+    t.feed(&frame(1, 5, 1, &[0x88])).unwrap();
+    assert_eq!((t.stats.completed, t.stats.errors, t.c.active()), (3, 1, 0));
+    assert_eq!(t.hist.len(), 3);
+}
+
+#[test]
 fn request_header_fragments_preserve_table_update_and_end_flags() {
     for update in [None, Some(0)] {
         let mut t = Test::new(0);
@@ -291,6 +370,11 @@ fn hyper_h2_interoperability() {
         } else {
             assert_eq!((stats.completed, stats.errors), (4, 0), "{path}");
         }
+        assert_eq!(
+            hist.len(),
+            stats.completed,
+            "{path}: every success needs a sample"
+        );
     }
 }
 
