@@ -347,3 +347,5 @@ clients. Failed trials are never counted as successful performance samples.
 
 See [H2/H3 comparison results](benchmarks/H2_H3_RESULTS.md) for the measured
 one-, two-, eight- and sixteen-worker results and their limitations.
+The subsequent [H2 optimization measurements](benchmarks/H2_OPTIMIZATION.md)
+show a 12.5–16.4% throughput improvement over that version at 64 connections.

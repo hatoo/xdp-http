@@ -91,10 +91,23 @@ impl Client {
     }
     fn frame(&mut self, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
         let len = (payload.len() as u32).to_be_bytes();
-        self.output.extend_from_slice(&len[1..]);
-        self.output.extend_from_slice(&[kind, flags]);
-        self.output.extend_from_slice(&stream.to_be_bytes());
+        let id = stream.to_be_bytes();
+        self.output.extend_from_slice(&[
+            len[1], len[2], len[3], kind, flags, id[0], id[1], id[2], id[3],
+        ]);
         self.output.extend_from_slice(payload);
+    }
+    fn request_headers(&mut self, id: u32, block: &[u8]) {
+        let chunks = block.chunks(MAX_FRAME);
+        let count = chunks.len();
+        for (i, chunk) in chunks.enumerate() {
+            self.frame(
+                if i == 0 { 1 } else { 9 },
+                u8::from(i == 0) | if i + 1 == count { 4 } else { 0 },
+                id,
+                chunk,
+            );
+        }
     }
     fn credit(&mut self, stream: u32, n: u32) {
         self.frame(8, 0, stream, &n.to_be_bytes());
@@ -111,20 +124,13 @@ impl Client {
         {
             let id = self.next;
             self.next += 2;
-            let mut prefix = Vec::new();
             if let Some(size) = self.table_update.take() {
+                let mut prefix = Vec::with_capacity(block.len() + 6);
                 hpack::size_update(&mut prefix, size);
-            }
-            prefix.extend_from_slice(block);
-            let chunks = prefix.chunks(MAX_FRAME);
-            let count = chunks.len();
-            for (i, chunk) in chunks.enumerate() {
-                self.frame(
-                    if i == 0 { 1 } else { 9 },
-                    u8::from(i == 0) | if i + 1 == count { 4 } else { 0 },
-                    id,
-                    chunk,
-                );
+                prefix.extend_from_slice(block);
+                self.request_headers(id, &prefix);
+            } else {
+                self.request_headers(id, block);
             }
             self.streams.insert(
                 id,
@@ -144,15 +150,14 @@ impl Client {
         self.streams.clear();
     }
     pub fn expire(&mut self, now: Instant, timeout: Duration, stats: &mut Stats) {
-        let expired: Vec<_> = self
-            .streams
-            .iter()
-            .filter(|(_, s)| now.duration_since(s.started) >= timeout)
-            .map(|(&id, _)| id)
-            .collect();
-        // A blocked transport must not accumulate unlimited CANCEL frames.
-        for id in expired {
-            self.streams.remove(&id);
+        // IDs and start times increase together. Once the oldest remaining
+        // stream is not due, no newer request can be due either. Completed or
+        // reset streams have already been removed, including out-of-order ones.
+        while let Some((&id, stream)) = self.streams.first_key_value() {
+            if now.duration_since(stream.started) < timeout {
+                break;
+            }
+            self.streams.pop_first();
             stats.errors += 1;
             stats.timeouts += 1;
             if self.output.len() + 13 <= MAX_OUTPUT {
@@ -169,9 +174,27 @@ impl Client {
         stats: &mut Stats,
         hist: &mut Histogram<u64>,
     ) -> Result<()> {
-        // The caller feeds bounded socket chunks. Keep only one partial frame.
+        // Whole frames are parsed directly from smoltcp's receive buffer.
+        // Copy only a trailing partial frame, or complete an earlier fragment.
+        if self.input.is_empty() {
+            let used = self.parse_frames(data, now, stats, hist)?;
+            self.input.extend_from_slice(&data[used..]);
+            return Ok(());
+        }
         self.input.extend_from_slice(data);
         let mut input = std::mem::take(&mut self.input);
+        let used = self.parse_frames(&input, now, stats, hist)?;
+        input.drain(..used);
+        self.input = input;
+        Ok(())
+    }
+    fn parse_frames(
+        &mut self,
+        input: &[u8],
+        now: Instant,
+        stats: &mut Stats,
+        hist: &mut Histogram<u64>,
+    ) -> Result<usize> {
         let mut pos = 0;
         while input.len() - pos >= 9 {
             let h = &input[pos..pos + 9];
@@ -205,9 +228,7 @@ impl Client {
             );
             pos += len + 9;
         }
-        input.drain(..pos);
-        self.input = input;
-        Ok(())
+        Ok(pos)
     }
     fn finish(
         &mut self,
@@ -227,29 +248,32 @@ impl Client {
         }
         Ok(())
     }
+    #[allow(clippy::too_many_arguments)]
     fn complete_headers(
         &mut self,
-        h: Headers,
+        stream: u32,
+        end: bool,
+        block: &[u8],
         now: Instant,
         stats: &mut Stats,
         hist: &mut Histogram<u64>,
     ) -> Result<()> {
-        let (status, length) = hpack::decode_response(&h.block)?;
-        if let Some(s) = self.streams.get_mut(&h.stream) {
+        let (status, length) = hpack::decode_response(block)?;
+        if let Some(s) = self.streams.get_mut(&stream) {
             match (s.status, status) {
                 (None, Some(code)) if (100..200).contains(&code) => {
-                    ensure!(code != 101 && !h.end, "invalid informational response")
+                    ensure!(code != 101 && !end, "invalid informational response")
                 }
                 (None, Some(code)) if (200..600).contains(&code) => {
                     s.status = Some(code);
                     s.length = if code == 304 { Some(0) } else { length };
                 }
-                (Some(_), None) => ensure!(h.end, "trailers must end the stream"),
+                (Some(_), None) => ensure!(end, "trailers must end the stream"),
                 _ => bail!("invalid HTTP/2 response status or trailers"),
             }
         }
-        if h.end {
-            self.finish(h.stream, now, stats, hist)?;
+        if end {
+            self.finish(stream, now, stats, hist)?;
         }
         Ok(())
     }
@@ -311,15 +335,14 @@ impl Client {
                     );
                     block = &block[5..];
                 }
-                let h = Headers {
-                    stream: id,
-                    end: flags & 1 != 0,
-                    block: block.to_vec(),
-                };
                 if flags & 4 != 0 {
-                    self.complete_headers(h, now, stats, hist)?;
+                    self.complete_headers(id, flags & 1 != 0, block, now, stats, hist)?;
                 } else {
-                    self.headers = Some(h);
+                    self.headers = Some(Headers {
+                        stream: id,
+                        end: flags & 1 != 0,
+                        block: block.to_vec(),
+                    });
                 }
             }
             9 => {
@@ -334,7 +357,7 @@ impl Client {
                 );
                 h.block.extend_from_slice(payload);
                 if flags & 4 != 0 {
-                    self.complete_headers(h, now, stats, hist)?;
+                    self.complete_headers(h.stream, h.end, &h.block, now, stats, hist)?;
                 } else {
                     self.headers = Some(h);
                 }

@@ -70,6 +70,61 @@ fn multiplexing_and_every_transport_split() {
     }
 }
 #[test]
+fn expiration_tracks_oldest_live_stream_after_out_of_order_completion() {
+    let mut t = Test::new(3);
+    let block = hpack::encode_request("GET", "http", "host", "/", &[], 0);
+    // Keep stream 1 pending while newer streams complete and are replaced.
+    t.feed(&frame(1, 5, 3, &[0x88])).unwrap();
+    t.feed(&frame(1, 5, 5, &[0x88])).unwrap();
+    t.now += Duration::from_millis(500);
+    t.c.start(&block, 3, t.now, &mut t.stats);
+    t.clear();
+    t.now += Duration::from_millis(500);
+    t.c.expire(t.now, Duration::from_secs(1), &mut t.stats);
+    assert_eq!(
+        (t.c.active(), t.stats.timeouts, t.stats.completed),
+        (2, 1, 2)
+    );
+    assert_eq!(t.c.output(), frame(3, 0, 1, &8u32.to_be_bytes()));
+    t.clear();
+    // A late response for the timed-out stream must not complete it twice.
+    t.feed(&frame(1, 5, 1, &[0x88])).unwrap();
+    t.feed(&frame(1, 5, 9, &[0x88])).unwrap();
+    t.now += Duration::from_millis(500);
+    t.c.expire(t.now, Duration::from_secs(1), &mut t.stats);
+    assert_eq!(
+        (t.c.active(), t.stats.timeouts, t.stats.completed),
+        (0, 2, 3)
+    );
+    assert_eq!(t.c.output(), frame(3, 0, 7, &8u32.to_be_bytes()));
+    t.c.expire(t.now, Duration::from_secs(1), &mut t.stats);
+    assert_eq!(t.stats.errors, 2);
+}
+
+#[test]
+fn request_header_fragments_preserve_table_update_and_end_flags() {
+    for update in [None, Some(0)] {
+        let mut t = Test::new(0);
+        t.c.table_update = update;
+        let block = hpack::encode_request("GET", "http", "host", &"/".repeat(MAX_FRAME), &[], 0);
+        t.c.start(&block, 1, t.now, &mut t.stats);
+        let mut expected = Vec::new();
+        if let Some(size) = update {
+            hpack::size_update(&mut expected, size);
+        }
+        expected.extend_from_slice(&block);
+        let wire = t.c.output();
+        assert_eq!(&wire[..9], &[0, 64, 0, 1, 1, 0, 0, 0, 1]);
+        assert_eq!(&wire[9..9 + MAX_FRAME], &expected[..MAX_FRAME]);
+        assert_eq!(
+            &wire[9 + MAX_FRAME..],
+            frame(9, 4, 1, &expected[MAX_FRAME..])
+        );
+        assert!(t.c.table_update.is_none());
+    }
+}
+
+#[test]
 fn continuation_interim_padding_and_trailers() {
     let mut t = Test::new(1);
     t.feed(&frame(1, 4, 1, b"\x08\x03103")).unwrap();
