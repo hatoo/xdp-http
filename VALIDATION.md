@@ -159,9 +159,9 @@ Verified locally:
 
 The interoperability test uses kernel loopback TCP to exercise the protocol
 engine without privileges. It does not validate the smoltcp/AF_XDP adapter.
-The new root smoke mode runs eight HTTP/2 cases with one and two workers;
-its execution is pending user confirmation. Previous HTTP/1.1 root results
-above predate this change.
+The user subsequently supplied the root-run HTTP/2 log recorded below.
+Previous HTTP/1.1 root results above predate this change; a post-change
+HTTP/1.1 root run has not been supplied.
 
 ```sh
 sudo env XDP_HTTP_H2=1 XDP_HTTP_H2_PYTHON=/tmp/xdp-http-h2-venv/bin/python \
@@ -171,3 +171,35 @@ sudo unshare --net bash scripts/smoke.sh
 
 See README.md for test environment setup and the supported HTTP/2 subset.
 HTTP/2 performance, TLS and physical NIC behavior have not been measured.
+
+
+### User-confirmed HTTP/2 AF_XDP integration
+
+The supplied log for the HTTP/2 smoke command ended with
+`AF_XDP smoke tests passed`. All eight cases passed with both one and two
+workers (16 trials), using four streams per TCP connection and generic/SKB +
+copy mode. These are functional tests against Python hyper-h2, not throughput
+benchmarks against hfast.
+
+| Case | 1 worker: completed / request errors | 2 workers: completed / request errors |
+| --- | ---: | ---: |
+| `/` | 7,272 / 0 | 7,536 / 0 |
+| `/interim` | 5,692 / 0 | 5,644 / 0 |
+| `/continuation` | 32 / 0 | 32 / 0 |
+| `/trailers` | 5,988 / 0 | 6,028 / 0 |
+| `/large` | 262 / 0 | 414 / 0 |
+| `/truncated` | 0 / 7,908 | 0 / 7,936 |
+| `/reset` | 0 / 12,652 | 0 / 12,708 |
+| `/stall` | 0 / 8 | 0 / 8 |
+
+Every case reported zero `connect_errors` and `dispatch_drops`. All successful
+requests were counted as 2xx; started requests equaled completions in success
+cases and errors in failure cases. Only `/stall` recorded timeouts (eight in
+each trial). Both workers made progress in every two-worker case.
+
+The `/large` cases completed 2 MiB bodies, exercising connection and stream
+WINDOW_UPDATE handling over smoltcp/AF_XDP. The two-worker case forwarded
+295,768 packets without dispatch drops. `/continuation` drained successfully
+after the one-second request-start interval (elapsed 1.637 and 1.582 seconds),
+with zero timeouts. The error messages in `/truncated`, `/reset`, and `/stall`
+are expected because those cases deliberately complete no valid responses.

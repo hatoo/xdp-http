@@ -185,8 +185,9 @@ and panic cancellation, and statistics aggregation. The updated implementation p
 with one and two workers in generic/SKB + copy mode. Both workers made progress,
 and forwarding drops were zero in every case.
 HTTP/2 has additional framing and accounting unit tests plus an independent
-hyper-h2 loopback interoperability test. Its root-run AF_XDP integration suite
-is prepared but has not yet been verified.
+hyper-h2 loopback interoperability test. The user-provided root-run log confirms
+all 16 HTTP/2 AF_XDP integration cases passed with one and two workers in
+generic/SKB + copy mode, with zero connection errors and forwarding drops.
 Native XDP, zero-copy, and repeated restarts on the same queue remain unverified.
 A [comparison against shb with hfast](benchmarks/HFAST_RESULTS.md) measured
 one- and two-worker throughput: at 256 total connections, xdp-http reached
