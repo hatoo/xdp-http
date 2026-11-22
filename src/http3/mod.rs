@@ -1,5 +1,6 @@
 pub mod proto;
 pub mod qpack;
+mod requests;
 
 use crate::{
     Stats,
@@ -20,7 +21,7 @@ struct Request {
 }
 pub struct Client {
     quic: Connection,
-    requests: BTreeMap<u64, Request>,
+    requests: requests::Requests<Request>,
     uni: BTreeMap<u64, proto::UniReader>,
     init: Vec<(Option<u64>, Vec<u8>, usize)>,
     goaway: Option<u64>,
@@ -42,7 +43,7 @@ impl Client {
         )?;
         Ok(Self {
             quic,
-            requests: BTreeMap::new(),
+            requests: requests::Requests::new(),
             uni: BTreeMap::new(),
             init: vec![
                 (None, proto::control_stream_prelude(), 0),
@@ -87,7 +88,7 @@ impl Client {
                 }
                 Event::Lost(reason) => bail!("QUIC connection lost: {reason}"),
                 Event::Readable(id) | Event::Opened(id) => {
-                    if let Some(r) = self.requests.get_mut(&id) {
+                    if let Some(r) = self.requests.get_mut(id) {
                         self.quic.consume(id, |data| {
                             stats.bytes += data.len() as u64;
                             r.response.feed(data)
@@ -104,7 +105,7 @@ impl Client {
                     }
                 }
                 Event::Stopped(id) => {
-                    if let Some(r) = self.requests.get_mut(&id) {
+                    if let Some(r) = self.requests.get_mut(id) {
                         r.stopped = true;
                     }
                 }
@@ -122,15 +123,15 @@ impl Client {
         }
         // Handle GOAWAY before completing any streams from the same datagram.
         if let Some(last) = self.goaway {
-            let ids: Vec<_> = self.requests.range(last..).map(|(&id, _)| id).collect();
+            let ids: Vec<_> = self.requests.iter_from(last).map(|(id, _)| id).collect();
             for id in ids {
-                self.requests.remove(&id);
+                self.requests.remove(id);
                 stats.errors += 1;
                 self.quic.retire(id, proto::H3_REQUEST_CANCELLED);
             }
         }
         for (id, reset) in finished {
-            if let Some(r) = self.requests.remove(&id) {
+            if let Some(r) = self.requests.remove(id) {
                 if reset.is_none() && r.response.complete() {
                     stats.completed += 1;
                     stats.statuses[(r.response.status() as usize / 100).min(5)] += 1;
@@ -148,10 +149,10 @@ impl Client {
             .requests
             .iter()
             .filter(|(_, r)| now.duration_since(r.start) >= timeout)
-            .map(|(&id, _)| id)
+            .map(|(id, _)| id)
             .collect();
         for id in expired {
-            self.requests.remove(&id);
+            self.requests.remove(id);
             stats.errors += 1;
             stats.timeouts += 1;
             self.quic.retire(id, proto::H3_REQUEST_CANCELLED);
@@ -191,7 +192,7 @@ impl Client {
                     self.last_progress = now;
                 }
             }
-            for (&id, r) in &mut self.requests {
+            for (id, r) in self.requests.iter_mut() {
                 if !r.stopped && r.sent < request.len() {
                     r.sent += self.quic.write(id, &request[r.sent..]);
                     if r.sent == request.len() {
