@@ -18,9 +18,11 @@ def run(cmd, **kw):
     return subprocess.run([str(x) for x in cmd], check=True, text=True, **kw)
 
 
-def parse_result(tool, output):
+def parse_result(tool, output, threads=None):
     if tool == 'shb':
         v = json.loads(output)
+        if threads is not None:
+            assert v['threads'] == threads, v
         assert v['requests']['errors'] == v['requests']['connectErrors'] == 0, v
         assert v['requests']['ok'] > 0, v
         assert v['statusCodes'] == {'200': v['requests']['ok']}, v
@@ -31,13 +33,17 @@ def parse_result(tool, output):
     assert int(v['completed']) > 0, v
     assert int(v['request_errors']) == int(v['connect_errors']) == 0, v
     assert v['started'] == v['completed'] == v['status_2xx'], v
+    if threads is not None:
+        assert int(v['threads']) == threads and int(v['dispatch_drops']) == 0, v
+        assert all(int(v[f'worker_{i}_completed']) > 0 for i in range(threads)), v
+        assert sum(int(v[f'worker_{i}_completed']) for i in range(threads)) == int(v['completed']), v
     latency = dict(item.split('=') for item in v['latency_us'].split())
     return {'rps': float(v['rps']), 'completed': int(v['completed']),
             'p50_us': float(latency['p50']), 'p99_us': float(latency['p99'])}
 
 
 def trial(args):
-    if os.readlink('/proc/self/ns/net') == os.readlink('/proc/1/ns/net'):
+    if not args.parent_netns or os.readlink('/proc/self/ns/net') == args.parent_netns:
         raise RuntimeError('trial must run in a fresh network namespace')
     out = Path(args.output).resolve()
     out.mkdir(parents=True, exist_ok=True)
@@ -56,7 +62,8 @@ def trial(args):
         else:
             raise RuntimeError('server namespace startup timeout')
         ns = ['nsenter', '-t', str(holder.pid), '-n']
-        run(['ip', 'link', 'add', 'bench-client', 'type', 'veth', 'peer', 'name', 'bench-server'])
+        run(['ip', 'link', 'add', 'bench-client', 'numrxqueues', args.threads, 'numtxqueues', args.threads,
+             'type', 'veth', 'peer', 'name', 'bench-server', 'numrxqueues', args.threads, 'numtxqueues', args.threads])
         run(['ip', 'link', 'set', 'bench-server', 'netns', str(holder.pid)])
         run(['ip', 'link', 'set', 'lo', 'up'])
         run(['ip', 'link', 'set', 'bench-client', 'up'])
@@ -94,21 +101,29 @@ http {{
 }}
 ''')
         server_log = open(out / 'server.log', 'w')
-        server = subprocess.Popen(ns + ['taskset', '-c', args.server_cpus,
-                                  args.nginx, '-e', 'stderr', '-p', str(out) + '/', '-c', str(config)],
-                                  stdout=server_log, stderr=server_log)
+        if args.server == 'hfast':
+            server_command = ns + [args.hfast, '--tcp', '8080', '--quic', '0', '--threads', str(len(cpus))]
+        else:
+            server_command = ns + ['taskset', '-c', args.server_cpus,
+                                  args.nginx, '-e', 'stderr', '-p', str(out) + '/', '-c', str(config)]
+        (out / 'server-command.json').write_text(json.dumps(server_command, indent=2))
+        server = subprocess.Popen(server_command, stdout=server_log, stderr=server_log)
         probe = "import socket; socket.create_connection(('198.18.0.2',8080),.1).close()"
         for _ in range(100):
             if server.poll() is not None:
-                raise RuntimeError(f'nginx failed: see {out}/server.log')
+                raise RuntimeError(f'{args.server} failed: see {out}/server.log')
             if subprocess.run(ns + [sys.executable, '-c', probe],
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
                 break
             time.sleep(.02)
         else:
-            raise RuntimeError('nginx readiness timeout')
+            raise RuntimeError('server readiness timeout')
+        if args.server == 'hfast':
+            placement = pin_hfast_workers(server.pid, [int(cpu) for cpu in cpus])
+            (out / 'server-affinity.json').write_text(json.dumps(placement, indent=2))
+        client_cpus = ','.join(args.client_cpus.split(',')[:args.threads])
         if args.tool == 'shb':
-            command = [args.shb, '-t', '1', '-c', str(args.connections), '-z', f'{args.duration}s',
+            command = [args.shb, '-t', str(args.threads), '-c', str(args.connections), '-z', f'{args.duration}s',
                        '--timeout', '5s', '-j', '-H', 'Host: bench.test',
                        '-H', 'User-Agent: xdp-http/0.1', '-H', 'Accept: */*',
                        'http://198.18.0.2:8080/']
@@ -116,9 +131,10 @@ http {{
             command = [args.xdp, '--interface', 'bench-client', '--source', '198.18.0.1/24',
                        '--target', '198.18.0.2', '--port', '8080', '--host', 'bench.test',
                        '--connections', str(args.connections), '--duration', str(args.duration),
-                       '--timeout', '5']
-        command = ['taskset', '-c', str(args.client_cpu)] + command
+                       '--timeout', '5', '--threads', str(args.threads), '--cpus', client_cpus]
+        command = ['taskset', '-c', client_cpus] + command
         (out / 'command.json').write_text(json.dumps(command, indent=2))
+        server_before = process_cpu_seconds(server.pid) if args.server == 'hfast' else None
         before = resource.getrusage(resource.RUSAGE_CHILDREN)
         with open(out / 'stderr.log', 'w') as errors:
             result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=errors, timeout=args.duration + 20)
@@ -126,8 +142,13 @@ http {{
         (out / 'stdout.log').write_text(result.stdout)
         if result.returncode:
             raise RuntimeError(f'{args.tool} exited {result.returncode}; see {out}/stderr.log and stdout.log')
-        values = parse_result(args.tool, result.stdout)
-        values.update(tool=args.tool, connections=args.connections,
+        values = parse_result(args.tool, result.stdout, args.threads)
+        if args.server == 'hfast':
+            values['server_cpu_seconds'] = process_cpu_seconds(server.pid) - server_before
+            actual = {tid: sorted(os.sched_getaffinity(int(tid))) for tid in placement}
+            if actual != placement:
+                raise RuntimeError(f'hfast changed affinity during measurement: {actual}')
+        values.update(tool=args.tool, threads=args.threads, connections=args.connections,
                       client_cpu_seconds=(after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime))
         (out / 'result.json').write_text(json.dumps(values, indent=2))
         print(json.dumps(values), flush=True)
@@ -144,75 +165,142 @@ http {{
         log.close()
 
 
+def process_cpu_seconds(pid):
+    # /proc/PID/stat includes all threads; fields after the final ')' start at 3.
+    fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
+    return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')
+
+
+def pin_hfast_workers(pid, cpus):
+    # hfast unconditionally pins worker i to CPU i, overriding its parent's mask.
+    # Wait for all TCP workers to finish that initialization before remapping.
+    for _ in range(200):
+        tasks = sorted(Path(f'/proc/{pid}/task').iterdir())
+        masks = {task.name: sorted(os.sched_getaffinity(int(task.name))) for task in tasks}
+        if len(masks) == len(cpus) and sorted(masks.values()) == [[i] for i in range(len(cpus))]:
+            placement = {tid: [cpus[mask[0]]] for tid, mask in masks.items()}
+            for tid, mask in placement.items():
+                os.sched_setaffinity(int(tid), mask)
+            if any(sorted(os.sched_getaffinity(int(tid))) != mask for tid, mask in placement.items()):
+                raise RuntimeError('hfast affinity verification failed')
+            return placement
+        time.sleep(.01)
+    raise RuntimeError(f'hfast workers did not reach the expected initial affinity: {masks}')
+
+
+def git_record(directory):
+    git = ['git', '-c', f'safe.directory={directory}', '-C', directory]
+    return {'head': run(git + ['rev-parse', 'HEAD'], stdout=subprocess.PIPE).stdout.strip(),
+            'diff': run(git + ['diff'], stdout=subprocess.PIPE).stdout,
+            'status': run(git + ['status', '--short', '--untracked-files=no'], stdout=subprocess.PIPE).stdout}
+
+
+def summarize(args, results):
+    body = '13-byte' if args.server == 'hfast' else '5-byte'
+    lines = ['# shb vs xdp-http', '', f'HTTP/1.1 keep-alive, {body} body, {args.server} over veth.',
+             f'{args.duration}s × {args.repeats} trials per configuration; median RPS.', '',
+             '| Workers | Connections | shb RPS | xdp-http RPS | xdp-http / shb |',
+             '| ---: | ---: | ---: | ---: | ---: |']
+    for threads, c in sorted({(v['threads'], v['connections']) for v in results}):
+        med = {tool: statistics.median(v['rps'] for v in results
+                                     if v['tool'] == tool and v['connections'] == c and v['threads'] == threads)
+               for tool in ['shb', 'xdp']}
+        lines.append(f"| {threads} | {c} | {med['shb']:,.0f} | {med['xdp']:,.0f} | {med['xdp']/med['shb']:.2f}× |")
+    lines += ['', 'AF_XDP uses generic/SKB + copy. Native XDP and hardware zero-copy are not measured.',
+              f'Client CPU pool: {args.client_cpus}; server CPUs: {args.server_cpus}.',
+              'Both clients use the same allowed CPUs and worker count. xdp-http pins individual workers; shb uses OS scheduling within that mask.',
+              'Both use the same veth queue count, with offloads disabled. Fresh namespaces are created per trial.',
+              'Warmups use separate processes/namespaces. RPS includes startup and final response drain as reported by each tool.',
+              'Client CPU seconds exclude server work and some softirq work. Server CPU seconds are also recorded for hfast.',
+              'hfast retains its CPU-modulo reuseport steering, so server-worker utilization may be uneven.',
+              'This is a WSL/veth comparison, not a physical-NIC benchmark.']
+    return '\n'.join(lines) + '\n'
+
+
 def benchmark(args):
     if os.geteuid() != 0:
         raise SystemExit('Run with sudo: this benchmark creates isolated network namespaces.')
     out = Path(args.output).resolve()
     out.mkdir(parents=True, exist_ok=False)
-    metadata = {'arguments': vars(args), 'kernel': os.uname().release,
-                'binaries': {p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
-                             for p in [args.shb, args.xdp]},
-                'shb_git_head': run(['git', '-c', f'safe.directory={ROOT.parent / "shb"}', '-C', ROOT.parent / 'shb', 'rev-parse', 'HEAD'],
-                                    stdout=subprocess.PIPE).stdout.strip(),
-                'shb_dirty': run(['git', '-c', f'safe.directory={ROOT.parent / "shb"}', '-C', ROOT.parent / 'shb', 'diff', '--stat'],
-                                 stdout=subprocess.PIPE).stdout,
-                'shb_fd_table_sha256': hashlib.sha256((ROOT.parent / 'shb/src/fd_table.rs').read_bytes()).hexdigest(),
-                'nginx_version': run([args.nginx, '-v'], capture_output=True).stderr.strip()}
-    (out / 'metadata.json').write_text(json.dumps(metadata, indent=2))
-    results = []
-    for c in [1, 16, 64, 256]:
-        # One discarded warmup per tool, then alternating order in each round.
-        for repeat in range(args.repeats + 1):
-            order = ['shb', 'xdp'] if repeat % 2 == 0 else ['xdp', 'shb']
-            for tool in order:
-                trial_out = out / f'c{c}-r{repeat}-{tool}'
-                print(f'c={c} round={repeat} tool={tool}' + (' (warmup)' if repeat == 0 else ''), flush=True)
-                command = ['unshare', '--net', sys.executable, str(Path(__file__).resolve()),
-                           '--trial', '--tool', tool, '--connections', str(c),
-                           '--duration', str(1 if repeat == 0 else args.duration),
-                           '--output', str(trial_out), '--shb', args.shb, '--xdp', args.xdp,
-                           '--nginx', args.nginx, '--client-cpu', str(args.client_cpu),
-                           '--server-cpus', args.server_cpus]
-                run(command, timeout=(1 if repeat == 0 else args.duration) + 40)
-                if repeat:
-                    results.append(json.loads((trial_out / 'result.json').read_text()))
-    (out / 'results.json').write_text(json.dumps(results, indent=2))
-    lines = ['# shb vs xdp-http', '', 'HTTP/1.1 keep-alive, 5-byte body, nginx over veth.',
-             f'One client CPU; {args.duration}s × {args.repeats} trials; median RPS.', '',
-             '| Connections | shb RPS | xdp-http RPS | shb / xdp-http |',
-             '| ---: | ---: | ---: | ---: |']
-    for c in [1, 16, 64, 256]:
-        med = {tool: statistics.median(v['rps'] for v in results
-                                     if v['tool'] == tool and v['connections'] == c)
-               for tool in ['shb', 'xdp']}
-        lines.append(f"| {c} | {med['shb']:,.0f} | {med['xdp']:,.0f} | {med['shb']/med['xdp']:.2f}× |")
-    lines += ['', 'AF_XDP uses generic/SKB + copy. These results do not measure native XDP or hardware zero-copy.',
-              'Both client CPUs are pinned identically; nginx runs on separate cores. Offloads are disabled for both.',
-              'Fresh namespaces per trial avoid tuple and AF_XDP queue reuse. Warmups use a separate process/namespace.',
-              'RPS includes startup and final response drain as reported by each tool. Latency definitions may differ.',
-              'Client CPU seconds include its threads but not all softirq/server work. This is a WSL/veth comparison, not a physical-NIC benchmark.']
-    (out / 'SUMMARY.md').write_text('\n'.join(lines) + '\n')
-    print('\n'.join(lines), flush=True)
-    # Make generated results editable by the invoking developer after sudo.
-    if 'SUDO_UID' in os.environ:
-        for path in [out, *out.rglob('*')]:
-            os.chown(path, int(os.environ['SUDO_UID']), int(os.environ['SUDO_GID']))
+    try:
+        server_binary = args.hfast if args.server == 'hfast' else args.nginx
+        metadata = {'arguments': vars(args), 'kernel': os.uname().release,
+                    'cpu_topology': run(['lscpu', '-e=CPU,CORE,SOCKET,ONLINE'], stdout=subprocess.PIPE).stdout,
+                    'binaries': {p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
+                                 for p in [args.shb, args.xdp, server_binary]},
+                    'shb': git_record(ROOT.parent / 'shb'),
+                    'xdp': git_record(ROOT),
+                    'shb_fd_table_sha256': hashlib.sha256((ROOT.parent / 'shb/src/fd_table.rs').read_bytes()).hexdigest()}
+        if args.server == 'hfast':
+            metadata['hfast'] = git_record(ROOT.parent / 'hfast')
+        else:
+            metadata['nginx_version'] = run([args.nginx, '-v'], capture_output=True).stderr.strip()
+        (out / 'metadata.json').write_text(json.dumps(metadata, indent=2))
+        results = []
+        for threads in args.thread_counts:
+            for c in args.connection_counts:
+                if c < threads:
+                    continue
+                for repeat in range(args.repeats + 1):
+                    order = ['shb', 'xdp'] if repeat % 2 == 0 else ['xdp', 'shb']
+                    for tool in order:
+                        trial_out = out / f't{threads}-c{c}-r{repeat}-{tool}'
+                        print(f't={threads} c={c} round={repeat} tool={tool}' + (' (warmup)' if repeat == 0 else ''), flush=True)
+                        command = ['unshare', '--net', sys.executable, str(Path(__file__).resolve()),
+                                   '--trial', '--parent-netns', os.readlink('/proc/self/ns/net'), '--tool', tool, '--connections', str(c), '--threads', str(threads),
+                                   '--duration', str(1 if repeat == 0 else args.duration), '--server', args.server,
+                                   '--output', str(trial_out), '--shb', args.shb, '--xdp', args.xdp,
+                                   '--nginx', args.nginx, '--hfast', args.hfast, '--client-cpus', args.client_cpus,
+                                   '--server-cpus', args.server_cpus]
+                        run(command, timeout=(1 if repeat == 0 else args.duration) + 40)
+                        if repeat:
+                            results.append(json.loads((trial_out / 'result.json').read_text()))
+                            (out / 'results.json').write_text(json.dumps(results, indent=2))
+        summary = summarize(args, results)
+        (out / 'SUMMARY.md').write_text(summary)
+        print(summary, flush=True)
+        print(f'Results: {out}', flush=True)
+    finally:
+        if 'SUDO_UID' in os.environ:
+            for path in [out, *out.rglob('*')]:
+                os.chown(path, int(os.environ['SUDO_UID']), int(os.environ['SUDO_GID']))
 
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--trial', action='store_true', help=argparse.SUPPRESS)
+    parser.add_argument('--parent-netns', help=argparse.SUPPRESS)
     parser.add_argument('--tool', choices=['shb', 'xdp'])
     parser.add_argument('--connections', type=int, default=64)
     parser.add_argument('--duration', type=int, default=5)
     parser.add_argument('--repeats', type=int, default=3)
-    parser.add_argument('--client-cpu', type=int, default=2)
-    parser.add_argument('--server-cpus', default='4,6')
+    parser.add_argument('--server', choices=['nginx', 'hfast'], default='nginx')
+    parser.add_argument('--threads', type=int, default=1, help=argparse.SUPPRESS)
+    parser.add_argument('--thread-counts', type=lambda v: [int(n) for n in v.split(',')])
+    parser.add_argument('--connection-counts', type=lambda v: [int(n) for n in v.split(',')], default=[1,16,64,256])
+    parser.add_argument('--client-cpu', type=int, help='Single CPU (legacy option)')
+    parser.add_argument('--client-cpus')
+    parser.add_argument('--server-cpus')
     parser.add_argument('--shb', default=str(ROOT.parent / 'shb/target/release/shb'))
-    parser.add_argument('--xdp', default='/usr/local/bin/xdp-http')
+    parser.add_argument('--xdp', default=str(ROOT / 'target/release/xdp-http'))
+    parser.add_argument('--hfast', default=str(ROOT.parent / 'hfast/target/release/hfast'))
     parser.add_argument('--nginx', default='/usr/sbin/nginx')
     parser.add_argument('--output', default=str(ROOT / 'benchmark-results' / time.strftime('%Y%m%d-%H%M%S')))
     args = parser.parse_args()
+    args.thread_counts = args.thread_counts or ([1,2] if args.server == 'hfast' else [1])
+    args.client_cpus = args.client_cpus or (str(args.client_cpu) if args.client_cpu is not None else ('8,10' if args.server == 'hfast' else '2'))
+    args.server_cpus = args.server_cpus or ('0,2,4,6' if args.server == 'hfast' else '4,6')
+    client_cpus = [int(cpu) for cpu in args.client_cpus.split(',')]
+    server_cpus = [int(cpu) for cpu in args.server_cpus.split(',')]
+    allowed = os.sched_getaffinity(0)
+    if (not set(client_cpus + server_cpus) <= allowed or set(client_cpus) & set(server_cpus)
+            or len(set(client_cpus)) != len(client_cpus) or len(set(server_cpus)) != len(server_cpus)):
+        parser.error('CPU lists must be distinct, disjoint, and within the allowed affinity mask')
+    counts = [args.threads] if args.trial else args.thread_counts
+    if min(counts) < 1 or max(counts) > min(64, len(client_cpus)):
+        parser.error('provide at least one client CPU for each worker (maximum 64 workers)')
+    if any(c < 1 or c > 32000 for c in args.connection_counts) or (args.trial and args.connections < args.threads):
+        parser.error('invalid connection counts')
     if args.duration < 1 or args.repeats < 1:
         parser.error('duration and repeats must be positive')
     if args.trial:
