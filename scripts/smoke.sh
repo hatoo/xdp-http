@@ -10,8 +10,16 @@ fi
 # Each case owns its network namespace, XDP attachment, and TCP tuples. Closing
 # an AF_XDP socket can leave deferred kernel teardown behind on a reused queue.
 if [[ $# == 0 ]]; then
+    paths=(/ /chunked /close /truncated /reset /stall)
+    if [[ ${XDP_HTTP_H2:-0} == 1 ]]; then
+        paths=(/ /interim /continuation /trailers /large /truncated /reset /stall)
+        "${XDP_HTTP_H2_PYTHON:-python3}" -c 'import h2' || {
+            echo 'Install scripts/h2-requirements.txt and set XDP_HTTP_H2_PYTHON' >&2
+            exit 1
+        }
+    fi
     for threads in 1 2; do
-        for path in / /chunked /close /truncated /reset /stall; do
+        for path in "${paths[@]}"; do
             XDP_HTTP_THREADS="$threads" unshare --net bash scripts/smoke.sh --case "$path"
         done
     done
@@ -24,7 +32,7 @@ if [[ $# != 2 || $1 != --case ]]; then
 fi
 path=$2
 case "$path" in
-    /|/chunked|/close) connections=4 ;;
+    /|/chunked|/close|/interim|/continuation|/trailers|/large) connections=4 ;;
     /truncated|/reset|/stall) connections=2 ;;
     *) echo "Unknown test case: $path" >&2; exit 2 ;;
 esac
@@ -42,7 +50,13 @@ ip addr add 198.18.0.2/24 dev xdp-server
 ethtool -K xdp-server tx off tso off gso off gro off
 # The client address 198.18.0.1 belongs to smoltcp, not Linux.
 ulimit -l unlimited 2>/dev/null || true
-python3 scripts/server.py &
+protocol_args=()
+if [[ ${XDP_HTTP_H2:-0} == 1 ]]; then
+    protocol_args=(--http2 --parallel 4)
+    "${XDP_HTTP_H2_PYTHON:-python3}" scripts/h2_server.py &
+else
+    python3 scripts/server.py &
+fi
 server_pid=$!
 trap 'kill "$server_pid" 2>/dev/null || true; wait "$server_pid" 2>/dev/null || true; ip link del xdp-client 2>/dev/null || true' EXIT
 python3 - <<'PY'
@@ -59,6 +73,6 @@ PY
 status=0
 result=$("$bin" --interface xdp-client --source 198.18.0.1/24 \
     --target 198.18.0.2 --port 8080 --connections "$connections" \
-    --threads "$threads" --duration 1 --timeout 1 --path "$path") || status=$?
+    "${protocol_args[@]}" --threads "$threads" --duration 1 --timeout 1 --path "$path") || status=$?
 echo "$result"
 python3 scripts/check_smoke.py "$path" "$status" "$threads" <<< "$result"

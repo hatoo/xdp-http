@@ -134,3 +134,40 @@ fallback supported both AF_XDP queues successfully.
 These runs used the Python fixture and short durations to check correctness.
 The small RPS differences between one and two workers do not establish multicore
 scaling; a separate benchmark with adequate server capacity is still required.
+
+## HTTP/2 implementation (2026-11-22)
+
+Added a local h2c prior-knowledge engine, using shb's stateless HPACK approach
+and adapting its MIT-licensed HPACK/status helpers. Production dependencies
+are unchanged: no h2, HPACK, HTTP client library or async runtime was added.
+
+Verified locally:
+
+- 50 default Rust tests passed; the optional interoperability test passed when
+  explicitly enabled (51 total with `--include-ignored`).
+- The independent hyper-h2 4.3.0 fixture completed four concurrent streams for
+  ordinary responses, informational headers, CONTINUATION, trailers and 2 MiB
+  bodies requiring stream and connection flow-control updates. Fragmented
+  reads/writes were exercised. Truncated bodies, RST_STREAM and timeout cases
+  each produced four request errors and zero completions.
+- Unit tests cover transport split boundaries, stream multiplexing, SETTINGS
+  limits/table-size changes, partial writes, malformed frame/header bounds,
+  GOAWAY rejection, timeout cancellation and error accounting without double
+  counting. HPACK integer and digit-Huffman examples are retained from shb.
+- Clippy with `-D warnings`, release build, shell syntax, four Python smoke
+  checker tests and six existing benchmark tests passed.
+
+The interoperability test uses kernel loopback TCP to exercise the protocol
+engine without privileges. It does not validate the smoltcp/AF_XDP adapter.
+The new root smoke mode runs eight HTTP/2 cases with one and two workers;
+its execution is pending user confirmation. Previous HTTP/1.1 root results
+above predate this change.
+
+```sh
+sudo env XDP_HTTP_H2=1 XDP_HTTP_H2_PYTHON=/tmp/xdp-http-h2-venv/bin/python \
+  unshare --net bash scripts/smoke.sh
+sudo unshare --net bash scripts/smoke.sh
+```
+
+See README.md for test environment setup and the supported HTTP/2 subset.
+HTTP/2 performance, TLS and physical NIC behavior have not been measured.

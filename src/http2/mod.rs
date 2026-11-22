@@ -1,0 +1,428 @@
+//! h2c prior knowledge over the worker's smoltcp socket. No async runtime or
+//! kernel TCP sockets. Framing and stream lifecycle are adapted from shb's
+//! approach; HPACK/status helpers retain its MIT notice in LICENSE-shb.
+pub mod hpack;
+mod status;
+
+use crate::Stats;
+use anyhow::{Result, bail, ensure};
+use hdrhistogram::Histogram;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+const MAX_FRAME: usize = 16384;
+const MAX_HEADERS: usize = 32768;
+const MAX_OUTPUT: usize = 262144;
+const WINDOW: u32 = 1 << 20;
+const PREFACE: &[u8] = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
+struct Stream {
+    started: Instant,
+    status: Option<u16>,
+    received: u32,
+    body: u64,
+    length: Option<u64>,
+}
+struct Headers {
+    stream: u32,
+    end: bool,
+    block: Vec<u8>,
+}
+pub struct Client {
+    input: Vec<u8>,
+    output: Vec<u8>,
+    sent: usize,
+    streams: BTreeMap<u32, Stream>,
+    next: u32,
+    max_streams: u32,
+    ready: bool,
+    settings_ack: bool,
+    goaway: bool,
+    headers: Option<Headers>,
+    received: u32,
+    table_size: u32,
+    table_update: Option<u32>,
+}
+impl Client {
+    pub fn new() -> Self {
+        let mut c = Self {
+            input: Vec::new(),
+            output: PREFACE.to_vec(),
+            sent: 0,
+            streams: BTreeMap::new(),
+            next: 1,
+            max_streams: u32::MAX,
+            ready: false,
+            settings_ack: false,
+            goaway: false,
+            headers: None,
+            received: 0,
+            table_size: 4096,
+            table_update: None,
+        };
+        let mut settings = Vec::new();
+        for (id, value) in [(1u16, 0u32), (2, 0), (4, WINDOW), (6, MAX_HEADERS as u32)] {
+            settings.extend_from_slice(&id.to_be_bytes());
+            settings.extend_from_slice(&value.to_be_bytes());
+        }
+        c.frame(4, 0, 0, &settings);
+        c.credit(0, WINDOW - 65535);
+        c
+    }
+    pub fn active(&self) -> usize {
+        self.streams.len()
+    }
+    pub fn ready(&self) -> bool {
+        self.ready && self.settings_ack
+    }
+    pub fn retired(&self) -> bool {
+        self.goaway || self.next > 0x7fff_ffff
+    }
+    pub fn output(&self) -> &[u8] {
+        &self.output[self.sent..]
+    }
+    pub fn consume(&mut self, n: usize) {
+        self.sent += n;
+        if self.sent == self.output.len() {
+            self.output.clear();
+            self.sent = 0;
+        }
+    }
+    fn frame(&mut self, kind: u8, flags: u8, stream: u32, payload: &[u8]) {
+        let len = (payload.len() as u32).to_be_bytes();
+        self.output.extend_from_slice(&len[1..]);
+        self.output.extend_from_slice(&[kind, flags]);
+        self.output.extend_from_slice(&stream.to_be_bytes());
+        self.output.extend_from_slice(payload);
+    }
+    fn credit(&mut self, stream: u32, n: u32) {
+        self.frame(8, 0, stream, &n.to_be_bytes());
+    }
+    pub fn start(&mut self, block: &[u8], limit: usize, now: Instant, stats: &mut Stats) {
+        // Don't queue requests behind a blocked TCP send. Control frames also
+        // share this bounded queue; feed rejects a peer that floods it.
+        if !self.output().is_empty() || !self.ready() || self.retired() {
+            return;
+        }
+        while self.streams.len() < limit.min(self.max_streams as usize)
+            && self.output.len() + block.len() + 32 <= MAX_OUTPUT
+            && !self.retired()
+        {
+            let id = self.next;
+            self.next += 2;
+            let mut prefix = Vec::new();
+            if let Some(size) = self.table_update.take() {
+                hpack::size_update(&mut prefix, size);
+            }
+            prefix.extend_from_slice(block);
+            let chunks = prefix.chunks(MAX_FRAME);
+            let count = chunks.len();
+            for (i, chunk) in chunks.enumerate() {
+                self.frame(
+                    if i == 0 { 1 } else { 9 },
+                    u8::from(i == 0) | if i + 1 == count { 4 } else { 0 },
+                    id,
+                    chunk,
+                );
+            }
+            self.streams.insert(
+                id,
+                Stream {
+                    started: now,
+                    status: None,
+                    received: 0,
+                    body: 0,
+                    length: None,
+                },
+            );
+            stats.started += 1;
+        }
+    }
+    pub fn fail(&mut self, stats: &mut Stats) {
+        stats.errors += self.streams.len() as u64;
+        self.streams.clear();
+    }
+    pub fn expire(&mut self, now: Instant, timeout: Duration, stats: &mut Stats) {
+        let expired: Vec<_> = self
+            .streams
+            .iter()
+            .filter(|(_, s)| now.duration_since(s.started) >= timeout)
+            .map(|(&id, _)| id)
+            .collect();
+        // A blocked transport must not accumulate unlimited CANCEL frames.
+        for id in expired {
+            self.streams.remove(&id);
+            stats.errors += 1;
+            stats.timeouts += 1;
+            if self.output.len() + 13 <= MAX_OUTPUT {
+                self.frame(3, 0, id, &8u32.to_be_bytes());
+            } else {
+                self.goaway = true;
+            }
+        }
+    }
+    pub fn feed(
+        &mut self,
+        data: &[u8],
+        now: Instant,
+        stats: &mut Stats,
+        hist: &mut Histogram<u64>,
+    ) -> Result<()> {
+        // The caller feeds bounded socket chunks. Keep only one partial frame.
+        self.input.extend_from_slice(data);
+        let mut input = std::mem::take(&mut self.input);
+        let mut pos = 0;
+        while input.len() - pos >= 9 {
+            let h = &input[pos..pos + 9];
+            let len = ((h[0] as usize) << 16) | ((h[1] as usize) << 8) | h[2] as usize;
+            let (kind, flags) = (h[3], h[4]);
+            let stream = u32::from_be_bytes(h[5..9].try_into().unwrap()) & 0x7fff_ffff;
+            ensure!(len <= MAX_FRAME, "HTTP/2 frame exceeds advertised limit");
+            ensure!(
+                self.ready || (kind == 4 && flags & 1 == 0),
+                "server preface must be SETTINGS; is h2c enabled?"
+            );
+            if input.len() - pos < len + 9 {
+                break;
+            }
+            ensure!(
+                self.headers.is_none() || kind == 9,
+                "interleaved header block"
+            );
+            self.on_frame(
+                kind,
+                flags,
+                stream,
+                &input[pos + 9..pos + 9 + len],
+                now,
+                stats,
+                hist,
+            )?;
+            ensure!(
+                self.output.len() <= MAX_OUTPUT,
+                "HTTP/2 control output limit exceeded"
+            );
+            pos += len + 9;
+        }
+        input.drain(..pos);
+        self.input = input;
+        Ok(())
+    }
+    fn finish(
+        &mut self,
+        id: u32,
+        now: Instant,
+        stats: &mut Stats,
+        hist: &mut Histogram<u64>,
+    ) -> Result<()> {
+        if let Some(s) = self.streams.remove(&id) {
+            if let Some(status) = s.status.filter(|_| s.length.is_none_or(|n| n == s.body)) {
+                stats.completed += 1;
+                stats.statuses[(status as usize / 100).min(5)] += 1;
+                hist.record(now.duration_since(s.started).as_micros().max(1) as u64)?;
+            } else {
+                stats.errors += 1;
+            }
+        }
+        Ok(())
+    }
+    fn complete_headers(
+        &mut self,
+        h: Headers,
+        now: Instant,
+        stats: &mut Stats,
+        hist: &mut Histogram<u64>,
+    ) -> Result<()> {
+        let (status, length) = hpack::decode_response(&h.block)?;
+        if let Some(s) = self.streams.get_mut(&h.stream) {
+            match (s.status, status) {
+                (None, Some(code)) if (100..200).contains(&code) => {
+                    ensure!(code != 101 && !h.end, "invalid informational response")
+                }
+                (None, Some(code)) if (200..600).contains(&code) => {
+                    s.status = Some(code);
+                    s.length = if code == 304 { Some(0) } else { length };
+                }
+                (Some(_), None) => ensure!(h.end, "trailers must end the stream"),
+                _ => bail!("invalid HTTP/2 response status or trailers"),
+            }
+        }
+        if h.end {
+            self.finish(h.stream, now, stats, hist)?;
+        }
+        Ok(())
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn on_frame(
+        &mut self,
+        kind: u8,
+        flags: u8,
+        id: u32,
+        payload: &[u8],
+        now: Instant,
+        stats: &mut Stats,
+        hist: &mut Histogram<u64>,
+    ) -> Result<()> {
+        match kind {
+            0 | 1 | 3 | 9 => ensure!(
+                id != 0 && id & 1 == 1 && id < self.next,
+                "frame on invalid or idle stream"
+            ),
+            4 | 6 | 7 => ensure!(id == 0, "connection frame on nonzero stream"),
+            _ => {}
+        }
+        match kind {
+            0 => {
+                let body = unpad(payload, flags)?;
+                if let Some(s) = self.streams.get_mut(&id) {
+                    ensure!(s.status.is_some(), "DATA before final response headers");
+                    ensure!(
+                        s.status != Some(204) && s.status != Some(304) || body.is_empty(),
+                        "body on bodyless status"
+                    );
+                    s.body += body.len() as u64;
+                    ensure!(
+                        s.length.is_none_or(|n| s.body <= n),
+                        "body exceeds content-length"
+                    );
+                    s.received += payload.len() as u32;
+                    if s.received >= WINDOW / 2 {
+                        let credit = std::mem::take(&mut s.received);
+                        self.credit(id, credit);
+                    }
+                }
+                self.received += payload.len() as u32;
+                if self.received >= WINDOW / 2 {
+                    let credit = std::mem::take(&mut self.received);
+                    self.credit(0, credit);
+                }
+                if flags & 1 != 0 {
+                    self.finish(id, now, stats, hist)?;
+                }
+            }
+            1 => {
+                let mut block = unpad(payload, flags)?;
+                if flags & 32 != 0 {
+                    ensure!(block.len() >= 5, "short HEADERS priority");
+                    ensure!(
+                        u32::from_be_bytes(block[..4].try_into().unwrap()) & 0x7fff_ffff != id,
+                        "self dependency"
+                    );
+                    block = &block[5..];
+                }
+                let h = Headers {
+                    stream: id,
+                    end: flags & 1 != 0,
+                    block: block.to_vec(),
+                };
+                if flags & 4 != 0 {
+                    self.complete_headers(h, now, stats, hist)?;
+                } else {
+                    self.headers = Some(h);
+                }
+            }
+            9 => {
+                let mut h = self
+                    .headers
+                    .take()
+                    .ok_or_else(|| anyhow::anyhow!("unexpected CONTINUATION"))?;
+                ensure!(h.stream == id, "CONTINUATION on wrong stream");
+                ensure!(
+                    h.block.len() + payload.len() <= MAX_HEADERS,
+                    "response headers too large"
+                );
+                h.block.extend_from_slice(payload);
+                if flags & 4 != 0 {
+                    self.complete_headers(h, now, stats, hist)?;
+                } else {
+                    self.headers = Some(h);
+                }
+            }
+            3 => {
+                ensure!(payload.len() == 4, "invalid RST_STREAM");
+                if self.streams.remove(&id).is_some() {
+                    stats.errors += 1;
+                }
+            }
+            4 => {
+                if flags & 1 != 0 {
+                    ensure!(
+                        payload.is_empty() && !self.settings_ack,
+                        "invalid SETTINGS ACK"
+                    );
+                    self.settings_ack = true;
+                } else {
+                    ensure!(payload.len().is_multiple_of(6), "invalid SETTINGS length");
+                    for e in payload.as_chunks::<6>().0 {
+                        let key = u16::from_be_bytes(e[..2].try_into().unwrap());
+                        let value = u32::from_be_bytes(e[2..].try_into().unwrap());
+                        match key {
+                            1 if value < self.table_size => {
+                                self.table_size = value;
+                                self.table_update = Some(value);
+                            }
+                            2 => ensure!(value == 0, "server enabled push"),
+                            3 => self.max_streams = value,
+                            4 => ensure!(value <= 0x7fff_ffff, "invalid initial window"),
+                            5 => ensure!(
+                                (16384..=0xff_ffff).contains(&value),
+                                "invalid maximum frame size"
+                            ),
+                            _ => {}
+                        }
+                    }
+                    self.ready = true;
+                    self.frame(4, 1, 0, &[]);
+                }
+            }
+            5 => bail!("server push is disabled"),
+            6 => {
+                ensure!(payload.len() == 8, "invalid PING");
+                if flags & 1 == 0 {
+                    self.frame(6, 1, 0, payload);
+                }
+            }
+            7 => {
+                ensure!(payload.len() >= 8, "invalid GOAWAY");
+                let last = u32::from_be_bytes(payload[..4].try_into().unwrap()) & 0x7fff_ffff;
+                self.goaway = true;
+                let rejected: Vec<_> = self
+                    .streams
+                    .range((last + 1)..)
+                    .map(|(&id, _)| id)
+                    .collect();
+                for id in rejected {
+                    self.streams.remove(&id);
+                    stats.errors += 1;
+                }
+            }
+            8 => {
+                ensure!(payload.len() == 4, "invalid WINDOW_UPDATE");
+                ensure!(
+                    u32::from_be_bytes(payload.try_into().unwrap()) & 0x7fff_ffff != 0,
+                    "zero WINDOW_UPDATE"
+                );
+                // GET has no DATA; no send-side flow-control credit is used.
+            }
+            2 => {
+                ensure!(id != 0 && payload.len() == 5, "invalid PRIORITY");
+            }
+            _ => {} // Extension frames are ignored outside header blocks.
+        }
+        Ok(())
+    }
+}
+fn unpad(payload: &[u8], flags: u8) -> Result<&[u8]> {
+    if flags & 8 == 0 {
+        return Ok(payload);
+    }
+    let pad = *payload
+        .first()
+        .ok_or_else(|| anyhow::anyhow!("missing padding length"))? as usize;
+    ensure!(pad < payload.len(), "invalid padding");
+    Ok(&payload[1..payload.len() - pad])
+}
+
+#[cfg(test)]
+mod tests;

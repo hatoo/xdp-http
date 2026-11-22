@@ -12,7 +12,7 @@ def check(path, status, output, threads=1):
         raise ValueError(f'{path}: missing HTTP statistics ({", ".join(sorted(missing))}); '
                          f'generator exited {status}, possibly during startup. See stderr above.')
     v = {key: int(values[key]) for key in required}
-    if path in ('/', '/chunked', '/close'):
+    if path in ('/', '/chunked', '/close', '/interim', '/continuation', '/trailers', '/large'):
         valid = (status == 0 and v['completed'] > 0 and v['request_errors'] == 0
                  and v['connect_errors'] == 0 and v['timeouts'] == 0
                  and v['started'] == v['completed'] == v['status_2xx'])
@@ -21,7 +21,7 @@ def check(path, status, output, threads=1):
                  and v['connect_errors'] == 0 and v['started'] == v['request_errors']
                  and (v['timeouts'] > 0 if path == '/stall' else v['timeouts'] == 0))
     valid = valid and all(v[f'worker_{i}_started'] > 0 for i in range(threads))
-    if path in ('/', '/chunked', '/close'):
+    if path in ('/', '/chunked', '/close', '/interim', '/continuation', '/trailers', '/large'):
         valid = valid and all(v[f'worker_{i}_completed'] > 0 for i in range(threads))
     valid = valid and sum(v[f'worker_{i}_started'] for i in range(threads)) == v['started']
     valid = valid and sum(v[f'worker_{i}_completed'] for i in range(threads)) == v['completed']

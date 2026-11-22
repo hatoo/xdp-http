@@ -1,0 +1,264 @@
+use super::*;
+
+fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![
+        (payload.len() >> 16) as u8,
+        (payload.len() >> 8) as u8,
+        payload.len() as u8,
+        kind,
+        flags,
+    ];
+    bytes.extend_from_slice(&stream.to_be_bytes());
+    bytes.extend_from_slice(payload);
+    bytes
+}
+struct Test {
+    c: Client,
+    stats: Stats,
+    hist: Histogram<u64>,
+    now: Instant,
+}
+impl Test {
+    fn new(streams: usize) -> Self {
+        let mut t = Self {
+            c: Client::new(),
+            stats: Stats::default(),
+            hist: Histogram::new(3).unwrap(),
+            now: Instant::now(),
+        };
+        t.clear();
+        t.feed(&frame(4, 0, 0, &[])).unwrap();
+        t.feed(&frame(4, 1, 0, &[])).unwrap();
+        t.clear();
+        t.c.start(
+            &hpack::encode_request("GET", "http", "localhost", "/", &[], 0),
+            streams,
+            t.now,
+            &mut t.stats,
+        );
+        t.clear();
+        t
+    }
+    fn clear(&mut self) {
+        let n = self.c.output().len();
+        self.c.consume(n);
+    }
+    fn feed(&mut self, data: &[u8]) -> Result<()> {
+        self.c.feed(data, self.now, &mut self.stats, &mut self.hist)
+    }
+}
+#[test]
+fn multiplexing_and_every_transport_split() {
+    let mut bytes = frame(1, 4, 1, &[0x88]);
+    bytes.extend(frame(1, 5, 3, &[0x8d])); // 404, HEADERS only
+    bytes.extend(frame(0, 1, 1, b"body"));
+    for split in 0..=bytes.len() {
+        let mut t = Test::new(2);
+        t.feed(&bytes[..split]).unwrap();
+        t.feed(&bytes[split..]).unwrap();
+        assert_eq!(
+            (
+                t.stats.started,
+                t.stats.completed,
+                t.stats.errors,
+                t.c.active()
+            ),
+            (2, 2, 0, 0)
+        );
+        assert_eq!(t.stats.statuses[2], 1);
+        assert_eq!(t.stats.statuses[4], 1);
+    }
+}
+#[test]
+fn continuation_interim_padding_and_trailers() {
+    let mut t = Test::new(1);
+    t.feed(&frame(1, 4, 1, b"\x08\x03103")).unwrap();
+    t.feed(&frame(1, 8, 1, &[2, 0x08, 0, 0])).unwrap();
+    t.feed(&frame(9, 4, 1, b"\x03201")).unwrap();
+    t.feed(&frame(0, 8, 1, &[2, b'x', 0, 0])).unwrap();
+    t.feed(&frame(1, 5, 1, b"\x00\x01x\x01y")).unwrap();
+    assert_eq!(t.stats.completed, 1);
+    for f in [
+        frame(9, 4, 1, &[]),
+        frame(0, 8, 1, &[1]),
+        frame(4, 0, 1, &[]),
+        frame(8, 0, 0, &[0; 4]),
+        frame(6, 0, 0, &[0; 7]),
+    ] {
+        assert!(Test::new(1).feed(&f).is_err());
+    }
+    let mut t = Test::new(1);
+    t.feed(&frame(1, 0, 1, &[])).unwrap();
+    assert!(t.feed(&frame(6, 0, 0, &[0; 8])).is_err());
+}
+#[test]
+fn truncation_timeout_reset_and_goaway_are_counted_once() {
+    let mut t = Test::new(4);
+    t.feed(&frame(1, 5, 1, b"\x88\x0f\x0d\x0213")).unwrap(); // CL=13, empty body
+    t.feed(&frame(3, 0, 3, &7u32.to_be_bytes())).unwrap();
+    t.feed(&frame(7, 0, 0, &[0, 0, 0, 5, 0, 0, 0, 0])).unwrap(); // reject stream 7
+    t.c.expire(
+        t.now + Duration::from_secs(1),
+        Duration::from_secs(1),
+        &mut t.stats,
+    );
+    t.c.fail(&mut t.stats);
+    assert_eq!(
+        (
+            t.stats.started,
+            t.stats.errors,
+            t.stats.completed,
+            t.stats.timeouts
+        ),
+        (4, 4, 0, 1)
+    );
+    assert!(t.c.retired());
+    t.feed(&frame(3, 0, 3, &8u32.to_be_bytes())).unwrap();
+    assert_eq!(t.stats.errors, 4);
+}
+#[test]
+fn settings_limits_output_backpressure_and_receive_credit() {
+    let mut t = Test::new(0);
+    t.feed(&frame(4, 0, 0, &[0, 3, 0, 0, 0, 2])).unwrap();
+    t.clear();
+    let block = hpack::encode_request("GET", "http", "host", "/", &[], 0);
+    t.c.start(&block, 10, t.now, &mut t.stats);
+    assert_eq!(t.c.active(), 2);
+    let len = t.c.output().len();
+    t.c.consume(1);
+    t.c.start(&block, 10, t.now, &mut t.stats);
+    assert_eq!(t.c.output().len(), len - 1);
+    t.clear();
+    t.feed(&frame(1, 4, 1, &[0x88])).unwrap();
+    for _ in 0..64 {
+        t.feed(&frame(0, 0, 1, &[0; 8192])).unwrap();
+    }
+    assert_eq!(t.c.output().len(), 26); // both stream and connection credit
+    let output = t.c.output();
+    assert_eq!(output[3], 8);
+    assert_eq!(output[16], 8);
+}
+#[test]
+fn malformed_headers_and_unbounded_frames_are_rejected() {
+    assert!(hpack::decode_response(&[0x88, 0xbe]).is_err()); // validate fields after status
+    assert!(hpack::decode_response(&[0x88, 0x88]).is_err());
+    assert!(hpack::decode_response(&[0x21, 0x88]).is_err());
+    let mut t = Test::new(1);
+    assert!(t.feed(&[0, 64, 1, 0, 0, 0, 0, 0, 1]).is_err());
+    let mut t = Test::new(1);
+    t.feed(&frame(1, 0, 1, &[0; 16384])).unwrap();
+    t.feed(&frame(9, 0, 1, &[0; 16384])).unwrap();
+    assert!(t.feed(&frame(9, 4, 1, &[0])).is_err());
+}
+
+/// Uses an independent implementation only as a test server. The production
+/// binary has no h2/HPACK/Tokio dependencies. Run with XDP_HTTP_H2_PYTHON set.
+#[test]
+#[ignore = "requires Python hyper-h2 (scripts/h2-requirements.txt)"]
+fn hyper_h2_interoperability() {
+    use std::{
+        io::{BufRead, BufReader, Read, Write},
+        net::TcpStream,
+        process::{Command, Stdio},
+    };
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let python = std::env::var("XDP_HTTP_H2_PYTHON").unwrap_or("python3".into());
+    let mut server = Server(
+        Command::new(python)
+            .args(["scripts/h2_server.py", "--host", "127.0.0.1", "--port", "0"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut port = String::new();
+    BufReader::new(server.0.stdout.take().unwrap())
+        .read_line(&mut port)
+        .unwrap();
+    for path in [
+        "/",
+        "/interim",
+        "/continuation",
+        "/trailers",
+        "/large",
+        "/truncated",
+        "/reset",
+        "/stall",
+    ] {
+        let mut socket = TcpStream::connect(format!("127.0.0.1:{}", port.trim())).unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket.set_nodelay(true).unwrap();
+        let mut c = Client::new();
+        let mut stats = Stats::default();
+        let mut hist = Histogram::new(3).unwrap();
+        let block = hpack::encode_request("GET", "http", "localhost", path, &[], 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let now = Instant::now();
+            assert!(now < deadline, "hung on {path}: {stats:?}");
+            let mut buf = [0; 4093]; // deliberately unrelated to HTTP/2 frame sizes
+            match socket.read(&mut buf) {
+                Ok(0) => panic!("unexpected EOF {path}"),
+                Ok(n) => c.feed(&buf[..n], now, &mut stats, &mut hist).unwrap(),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("{e}"),
+            }
+            if stats.started == 0 {
+                c.start(&block, 4, now, &mut stats);
+            }
+            c.expire(now, Duration::from_secs(2), &mut stats);
+            if !c.output().is_empty() {
+                // Deliberately fragment writes as well as reads.
+                match socket.write(&c.output()[..c.output().len().min(17)]) {
+                    Ok(n) => c.consume(n),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("{e}"),
+                }
+            }
+            if stats.started > 0 && c.active() == 0 {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert_eq!(stats.started, 4, "{path}");
+        if ["/truncated", "/reset", "/stall"].contains(&path) {
+            assert_eq!((stats.completed, stats.errors), (0, 4), "{path}");
+            assert_eq!(
+                stats.timeouts,
+                if path == "/stall" { 4 } else { 0 },
+                "{path}"
+            );
+        } else {
+            assert_eq!((stats.completed, stats.errors), (4, 0), "{path}");
+        }
+    }
+}
+
+#[test]
+fn huffman_lengths_and_settings_table_shrink() {
+    // Independently generated with python-hpack 4.1: Huffman name and value.
+    let (status, length) =
+        hpack::decode_response(b"\x88\x00\x8a\x21\xea\x49\x6a\x4a\xd4\x16\xa9\x93\x3f\x82\x08\x19")
+            .unwrap();
+    assert_eq!((status, length), (Some(200), Some(103)));
+    assert!(hpack::decode_response(b"\x88\x0f\x0d\x012\x0f\x0d\x012").is_err());
+    assert!(hpack::decode_response(&[0x88, 0x9c]).is_err());
+    let mut t = Test::new(0);
+    t.feed(&frame(4, 0, 0, &[0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0]))
+        .unwrap();
+    t.clear();
+    t.c.start(
+        &hpack::encode_request("GET", "http", "h", "/", &[], 0),
+        1,
+        t.now,
+        &mut t.stats,
+    );
+    assert_eq!(t.c.output()[9], 0x20); // encoder table shrink before fields
+    let mut t = Test::new(0);
+    assert!(t.feed(&frame(4, 0, 0, &[0, 2, 0, 0, 0, 1])).is_err());
+}

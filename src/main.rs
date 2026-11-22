@@ -1,6 +1,7 @@
 mod device;
 mod dispatch;
 mod http;
+mod http2;
 mod parallel;
 
 use anyhow::{Context, Result, ensure};
@@ -26,7 +27,7 @@ use libxdp_sys as _;
 #[derive(Parser, Debug)]
 #[command(
     version,
-    about = "HTTP/1.1 load generator over AF_XDP + smoltcp (Linux, IPv4)"
+    about = "HTTP/1.1 and HTTP/2 load generator over AF_XDP + smoltcp (Linux, IPv4)"
 )]
 struct Args {
     #[arg(long)]
@@ -65,8 +66,14 @@ struct Args {
     native: bool,
     #[arg(long, requires = "native")]
     zero_copy: bool,
-    #[arg(long)]
+    #[arg(long, conflicts_with = "http2")]
     no_keepalive: bool,
+    /// Use cleartext HTTP/2 prior knowledge (h2c), without HTTP/1.1 upgrade
+    #[arg(long)]
+    http2: bool,
+    /// Maximum concurrent HTTP/2 streams per TCP connection
+    #[arg(short = 'p', long, requires = "http2", default_value_t = 32, value_parser = clap::value_parser!(u16).range(1..=4096))]
+    parallel: u16,
 }
 struct Connection {
     handle: SocketHandle,
@@ -430,6 +437,14 @@ impl Worker {
         let mut stats = Stats::default();
         let mut histogram = Histogram::<u64>::new(3)?;
         let mut ports = Ports::new(id, args.threads as usize);
+        let mut h2: Vec<Option<http2::Client>> = (0..connections.len()).map(|_| None).collect();
+        let authority = args
+            .host
+            .clone()
+            .unwrap_or_else(|| format!("{}:{}", args.target, args.port));
+        let h2_request =
+            http2::hpack::encode_request("GET", "http", &authority, &args.path, &[], 0);
+        let mut reported_h2_error = false;
         let timeout = Duration::from_secs(args.timeout);
         let duration = Duration::from_secs(args.duration);
         eprintln!(
@@ -447,8 +462,86 @@ impl Worker {
             let now = Instant::now();
             let elapsed = now.duration_since(epoch);
             let sending = elapsed < duration && !stopped.load(Ordering::Relaxed);
-            for c in &mut connections {
+            for (index, c) in connections.iter_mut().enumerate() {
                 let socket = sockets.get_mut::<tcp::Socket>(c.handle);
+                if args.http2 {
+                    if h2[index].is_none() && socket.state() == tcp::State::Established {
+                        h2[index] = Some(http2::Client::new());
+                    }
+                    if let Some(client) = &mut h2[index] {
+                        let mut failed = false;
+                        while socket.can_recv() {
+                            let parsed = socket
+                                .recv(|data| {
+                                    stats.bytes += data.len() as u64;
+                                    (
+                                        data.len(),
+                                        client.feed(data, now, &mut stats, &mut histogram),
+                                    )
+                                })
+                                .context("receive HTTP/2 TCP bytes")?;
+                            if let Err(error) = parsed {
+                                if !reported_h2_error {
+                                    eprintln!("worker {id}: HTTP/2 connection error: {error:#}");
+                                    reported_h2_error = true;
+                                }
+                                failed = true;
+                                break;
+                            }
+                        }
+                        client.expire(now, timeout, &mut stats);
+                        let closed = !socket.may_recv() || !socket.may_send();
+                        let idle_timeout =
+                            client.active() == 0 && now.duration_since(c.connected_at) >= timeout;
+                        if failed
+                            || closed
+                            || idle_timeout
+                            || (client.retired() && client.active() == 0)
+                        {
+                            if !client.ready() || idle_timeout {
+                                stats.connect_errors += 1;
+                            }
+                            client.fail(&mut stats);
+                            h2[index] = None;
+                            reset(c, socket, &mut ports, elapsed);
+                            continue;
+                        }
+                        if sending {
+                            client.start(&h2_request, args.parallel as usize, now, &mut stats);
+                        }
+                        if client.active() > 0 {
+                            c.connected_at = now;
+                        }
+                        if socket.can_send() && !client.output().is_empty() {
+                            let n = socket
+                                .send_slice(client.output())
+                                .map_err(|e| anyhow::anyhow!("HTTP/2 TCP send: {e:?}"))?;
+                            client.consume(n);
+                        }
+                    } else if c.port.is_some()
+                        && (socket.state() == tcp::State::Closed
+                            || now.duration_since(c.connected_at) >= timeout)
+                    {
+                        stats.connect_errors += 1;
+                        reset(c, socket, &mut ports, elapsed);
+                        continue;
+                    }
+                    if sending
+                        && c.port.is_none()
+                        && let Some(port) = ports.acquire(elapsed)
+                    {
+                        socket
+                            .connect(
+                                iface.context(),
+                                (IpAddress::Ipv4(args.target), args.port),
+                                (source.address(), port),
+                            )
+                            .map_err(|e| anyhow::anyhow!("TCP connect: {e:?}"))?;
+                        c.port = Some(port);
+                        c.connected_at = now;
+                    }
+                    continue;
+                }
                 if let Some(started) = c.started {
                     let mut failed = false;
                     while socket.can_recv() {
@@ -527,7 +620,12 @@ impl Worker {
                 }
             }
             device.service()?;
-            if !sending && connections.iter().all(|c| c.started.is_none()) {
+            if !sending
+                && connections.iter().all(|c| c.started.is_none())
+                && h2
+                    .iter()
+                    .all(|c| c.as_ref().is_none_or(|c| c.active() == 0))
+            {
                 completion.mark();
             }
             if completion.all_done() {
@@ -556,6 +654,30 @@ impl Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn http2_cli_modes() {
+        let base = [
+            "xdp-http",
+            "--interface",
+            "unused",
+            "--source",
+            "198.18.0.1/24",
+            "--target",
+            "198.18.0.2",
+        ];
+        let args = Args::try_parse_from(base).unwrap();
+        assert!(!args.http2);
+        let args = Args::try_parse_from(base.into_iter().chain(["--http2", "-p", "16"])).unwrap();
+        assert!(args.http2);
+        assert_eq!(args.parallel, 16);
+        for tail in [
+            vec!["-p", "32"],
+            vec!["--http2", "--no-keepalive"],
+            vec!["--http2", "-p", "0"],
+        ] {
+            assert!(Args::try_parse_from(base.into_iter().chain(tail)).is_err());
+        }
+    }
     #[test]
     fn ports_are_unique_and_quarantined() {
         let mut ports = Ports::new(0, 1);

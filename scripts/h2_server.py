@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Independent HTTP/2 fixture (test-only dependency: hyper-h2==4.3.0)."""
+import argparse
+import socketserver
+import h2.config
+import h2.connection
+import h2.events
+
+
+class Handler(socketserver.BaseRequestHandler):
+    def handle(self):
+        conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=False, header_encoding='utf-8'))
+        conn.initiate_connection()
+        pending = {}
+        try:
+            self.request.sendall(conn.data_to_send())
+            while data := self.request.recv(65536):
+                for event in conn.receive_data(data):
+                    if isinstance(event, h2.events.RequestReceived):
+                        path = dict(event.headers)[':path']
+                        sid = event.stream_id
+                        if path == '/stall':
+                            continue
+                        if path == '/reset':
+                            conn.reset_stream(sid, error_code=2)
+                            continue
+                        size = 2 * 1024 * 1024 if path == '/large' else 13
+                        if path == '/interim':
+                            conn.send_headers(sid, [(':status', '103'), ('link', '</style.css>')])
+                        headers = [(':status', '200'), ('content-length', str(size)), ('content-type', 'text/plain')]
+                        if path == '/continuation':
+                            # Force a CONTINUATION even after Huffman compression.
+                            headers += [('x-fixture', '0123456789abcdef' * 1600)]
+                        conn.send_headers(sid, headers)
+                        if path == '/truncated':
+                            # hyper-h2 permits a local application to emit a short
+                            # body; the client must check content-length itself.
+                            conn.send_data(sid, b'short', end_stream=True)
+                        else:
+                            pending[sid] = [size, path == '/trailers']
+                    elif isinstance(event, h2.events.StreamReset):
+                        pending.pop(event.stream_id, None)
+                # Round-robin body chunks: exercise multiplexing, connection and
+                # stream flow control, and trailers on an independent stack.
+                while pending:
+                    progressed = False
+                    for sid, state in list(pending.items()):
+                        n = min(state[0], conn.local_flow_control_window(sid), conn.max_outbound_frame_size)
+                        if n <= 0:
+                            continue
+                        state[0] -= n
+                        end = state[0] == 0
+                        conn.send_data(sid, b'x' * n, end_stream=end and not state[1])
+                        if end:
+                            if state[1]:
+                                conn.send_headers(sid, [('x-finished', 'yes')], end_stream=True)
+                            del pending[sid]
+                        progressed = True
+                    if not progressed:
+                        break
+                output = conn.data_to_send()
+                if output:
+                    self.request.sendall(output)
+        except (OSError, h2.exceptions.H2Error):
+            return
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--host', default='198.18.0.2')
+    parser.add_argument('--port', type=int, default=8080)
+    args = parser.parse_args()
+    class Server(socketserver.ThreadingTCPServer):
+        allow_reuse_address = True
+        daemon_threads = True
+    with Server((args.host, args.port), Handler) as server:
+        print(server.server_address[1], flush=True)
+        server.serve_forever()

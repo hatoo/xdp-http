@@ -1,6 +1,6 @@
 # xdp-http
 
-An HTTP/1.1 load generator for Linux using AF_XDP and smoltcp.
+An HTTP/1.1 and HTTP/2 load generator for Linux using AF_XDP and smoltcp.
 It handles Ethernet, ARP, IPv4, and TCP through smoltcp instead of kernel TCP sockets.
 xsk-rs and libxdp manage AF_XDP UMEM, rings, and XDP program loading.
 
@@ -105,13 +105,66 @@ RSTs, and timeouts. It disables veth transmit checksum and GSO offloads so that
 AF_XDP receives packets with completed checksums. Depending on host settings,
 root inside a user namespace alone may not have permission to load BPF programs.
 
+## HTTP/2 (h2c prior knowledge)
+
+Add `--http2 --parallel 32` to the usual command:
+
+```sh
+sudo target/release/xdp-http --interface xdp-client --source 198.18.0.1/24 \
+  --target 198.18.0.2 --port 8080 --http2 --connections 8 --parallel 32 \
+  --threads 2 --duration 10
+```
+
+`--connections` remains the total number of TCP connections across workers.
+`--parallel` (or `-p`, default 32, maximum 4096) limits simultaneous requests
+**per connection**, additionally bounded by the server's SETTINGS. The example
+allows up to 256 active streams. HTTP/1.1 remains the default.
+
+The HTTP/2 engine is implemented locally, following [shb](https://github.com/hatoo/shb),
+with its HPACK and status helpers adapted under the [MIT license](src/http2/LICENSE-shb).
+No HTTP/2 library, async runtime, or kernel TCP socket is used by the load generator.
+It supports SETTINGS/ACK, multiplexing, fragmented HEADERS/CONTINUATION,
+informational responses, trailers, PING, receive flow control, RST_STREAM,
+GOAWAY draining and per-stream cancellation on timeout. Content-Length, when
+present, is checked against received DATA excluding padding.
+
+This mode is cleartext GET only: TLS/ALPN, HTTP/1.1 Upgrade, uploads and server
+push are not implemented. Like shb, it advertises a zero-sized HPACK dynamic
+table and pre-encodes reusable requests. It decodes status and Content-Length
+(including Huffman digits); other fields are skipped, not fully semantically
+validated. Encoded response header blocks are limited to 32 KiB. It waits for
+SETTINGS acknowledgement before opening streams. `--no-keepalive` conflicts
+with `--http2`.
+
+HTTP/2 latency starts when a stream is queued, including any wait for TCP to
+accept those bytes, and ends at END_STREAM. Reset, refused and GOAWAY-rejected
+streams count as request errors; requests are not silently replayed. TCP or
+HTTP/2 handshake failures and a connection with no stream progress for
+`--timeout` count as connection errors. `response_bytes` counts all received
+HTTP/2 bytes, including frames and connection control traffic. These semantics
+are not identical to every other benchmark tool.
+
+An independent Python hyper-h2 server is used **only for tests**:
+
+```sh
+python3 -m venv /tmp/xdp-http-h2-venv
+/tmp/xdp-http-h2-venv/bin/pip install -r scripts/h2-requirements.txt
+XDP_HTTP_H2_PYTHON=/tmp/xdp-http-h2-venv/bin/python \
+  cargo test hyper_h2_interoperability -- --ignored
+sudo env XDP_HTTP_H2=1 XDP_HTTP_H2_PYTHON=/tmp/xdp-http-h2-venv/bin/python \
+  unshare --net bash scripts/smoke.sh
+```
+
+The root HTTP/2 smoke suite runs eight cases with one and two workers, including
+2 MiB bodies that require both connection and stream WINDOW_UPDATE frames.
+
 ## Features and measurement semantics
 
-- IPv4 and HTTP/1.1 GET. DNS, TLS, HTTP/2, IPv6, VLANs, and HTTP pipelining are not supported.
-- One RX queue per worker. This is a closed-loop generator: each connection waits for the entire response before sending its next request. The event loop busy-polls.
-- Keep-alive is enabled by default. Use `--no-keepalive` to reconnect for every request.
+- IPv4 GET over HTTP/1.1 or cleartext HTTP/2. DNS, TLS, IPv6, VLANs, and HTTP/1.1 pipelining are not supported.
+- One RX queue per worker. This is a closed-loop generator: HTTP/1.1 waits for the entire response before sending the next request; HTTP/2 maintains up to `--parallel` active streams per connection. The event loop busy-polls.
+- HTTP/1.1 keep-alive is enabled by default. Use `--no-keepalive` to reconnect for every request.
 - Supports Content-Length, chunked encoding with extensions and trailers, and response termination by FIN. Bodies are streamed without retaining their contents. HTTP/1.0 connections are not reused.
-- Headers are limited to 32 KiB and 128 fields; trailers are limited to 32 KiB in total. Ambiguous Content-Length / Transfer-Encoding framing is rejected.
+- HTTP/1.1 headers are limited to 32 KiB and 128 fields; trailers are limited to 32 KiB in total. Ambiguous Content-Length / Transfer-Encoding framing is rejected.
 - Latency runs from the start of writing the request into the TCP send buffer to receipt of the entire response. It excludes TCP connection establishment. Mean, p50, p95, p99, and maximum latency are reported in microseconds for completed HTTP responses. HTTP 4xx and 5xx responses are included and counted separately by status class.
 - RPS is completed responses divided by total elapsed seconds, including connection establishment and the final response drain. After `--duration`, the generator stops starting new requests and waits for pending responses until their `--timeout`. Ctrl-C follows the same shutdown behavior.
 - `request_errors` counts HTTP/TCP errors and timeouts after a request starts. `connect_errors` counts connection establishment failures. `timeouts` is a subset of `request_errors`. `response_bytes` includes both HTTP headers and bodies.
@@ -125,12 +178,15 @@ not make the entire application copy-free. Measure performance on your target NI
 
 ## Validation
 
-The parallel implementation passes 20 Rust tests, Clippy, the release build,
+The original HTTP/1.1 parallel implementation passed 20 Rust tests, Clippy, the release build,
 and four Python tests for smoke-test validation. Tests cover port partitioning,
 TCP steering, ARP sharing, channel backpressure, CPU affinity, worker failure
 and panic cancellation, and statistics aggregation. The updated implementation passed all 12 root-run veth integration cases
 with one and two workers in generic/SKB + copy mode. Both workers made progress,
 and forwarding drops were zero in every case.
+HTTP/2 has additional framing and accounting unit tests plus an independent
+hyper-h2 loopback interoperability test. Its root-run AF_XDP integration suite
+is prepared but has not yet been verified.
 Native XDP, zero-copy, and repeated restarts on the same queue remain unverified.
 A [comparison against shb with hfast](benchmarks/HFAST_RESULTS.md) measured
 one- and two-worker throughput: at 256 total connections, xdp-http reached
