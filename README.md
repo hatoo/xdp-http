@@ -87,6 +87,55 @@ per worker. Forwarding drops may trigger TCP retransmissions or timeouts.
 UMEM allocation is approximately 16 MiB per worker, in addition to TCP buffers.
 Multiple workers increase the required memory and memlock allowance.
 
+## Passwordless development runner (optional)
+
+For a trusted development machine, install one root-owned entry point instead
+of entering a password for each test. This deliberately trusts the editable
+repository, its binaries, the fixture environment and benchmark arguments:
+**the permitted user effectively has root execution access**. The network
+namespaces isolate test interfaces, not root filesystem access.
+
+One-time setup (build the release binary separately as your normal user):
+
+```sh
+python3 -m venv ~/.local/share/xdp-http/h2-venv
+~/.local/share/xdp-http/h2-venv/bin/pip install -r scripts/h2-requirements.txt
+python3 scripts/install_dev_runner.py --check
+sudo python3 scripts/install_dev_runner.py
+sudo -n /usr/local/sbin/xdp-http-dev status
+```
+
+The installer creates `/usr/local/sbin/xdp-http-dev`,
+`/etc/xdp-http-dev.json` and `/etc/sudoers.d/xdp-http-dev`, owned by root.
+The NOPASSWD rule applies only to this entry point for the installing user
+(`SUDO_USER`); `--user NAME` can select another local non-root user. Sudoers
+syntax is checked with `visudo`. No capability is added to bash or Python.
+HTTP/2 fixture dependencies are installed by the normal user, not by root.
+
+After installation, these commands can run unattended, including from Codex:
+
+```sh
+sudo -n /usr/local/sbin/xdp-http-dev smoke
+sudo -n /usr/local/sbin/xdp-http-dev smoke-h2
+sudo -n /usr/local/sbin/xdp-http-dev compare --server hfast
+sudo -n /usr/local/sbin/xdp-http-dev peak --help
+```
+
+`smoke` and `smoke-h2` create a fresh network namespace and accept no additional
+arguments. `compare` and `peak` pass arguments directly to their respective
+benchmark scripts. The runner uses a fixed PATH and discards caller environment
+overrides, retaining the configured user identity for result-file ownership.
+Changes to project code and release builds take effect immediately; reinstall
+only after moving the repository or changing the runner/configuration itself.
+The stable fixture venv avoids depending on a directory under `/tmp`.
+
+To revoke access and remove the installed entry point:
+
+```sh
+sudo rm /etc/sudoers.d/xdp-http-dev
+sudo rm /usr/local/sbin/xdp-http-dev /etc/xdp-http-dev.json
+```
+
 ## Isolated integration tests
 
 After building, run the following command. Each test case creates a fresh network
