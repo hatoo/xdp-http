@@ -81,7 +81,9 @@ ready_file=$(mktemp)
 if [[ ${XDP_HTTP_H3:-0} == 1 ]]; then
     protocol_args=(--http3 --insecure --server-name localhost --parallel 4)
     if [[ $connections == 4 ]]; then timeout=5; fi
-    "$fixture_python" scripts/h3_server.py --ready-file "$ready_file" &
+    "$fixture_python" scripts/h3_server.py --ready-file "$ready_file" \
+        --max-data "${XDP_HTTP_H3_MAX_DATA:-4194304}" \
+        --max-stream-data "${XDP_HTTP_H3_MAX_STREAM_DATA:-1048576}" &
 elif [[ ${XDP_HTTP_H2:-0} == 1 ]]; then
     protocol_args=(--http2 --parallel 4)
     "$fixture_python" scripts/h2_server.py &

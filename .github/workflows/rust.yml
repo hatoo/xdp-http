@@ -35,7 +35,7 @@ jobs:
           cargo test --locked --release
       - name: Independent HTTP/2 and HTTP/3 interoperability
         run: |
-          .venv/bin/python -m unittest discover -s tests -p 'test_h2_server.py' -v
+          .venv/bin/python -m unittest discover -s tests -p 'test_h*_server.py' -v
           XDP_HTTP_H2_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release hyper_h2_interoperability -- --ignored --nocapture
           XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release aioquic_interoperability -- --ignored --nocapture
       - name: Build and identify the smoke-test binary
@@ -53,6 +53,14 @@ jobs:
             XDP_HTTP_H2_PYTHON="$PWD/.venv/bin/python" \
             XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" \
             unshare --net bash scripts/smoke.sh 2>&1 | tee ci-results/af-xdp-smoke.log
+          sha256sum --check ci-results/sha256.txt
+      - name: AF_XDP H3 with initially blocked request writes
+        run: |
+          set -o pipefail
+          sudo env XDP_HTTP_BIN="$PWD/target/release/xdp-http" \
+            XDP_HTTP_H3=1 XDP_HTTP_H3_MAX_DATA=32 XDP_HTTP_H3_MAX_STREAM_DATA=32 \
+            XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" \
+            unshare --net bash scripts/smoke.sh 2>&1 | tee ci-results/small-window-smoke.log
           sha256sum --check ci-results/sha256.txt
       - name: Preserve candidate identity and native test evidence
         if: always()
