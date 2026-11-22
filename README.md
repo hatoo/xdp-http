@@ -131,8 +131,10 @@ TCP steering, ARP sharing, channel backpressure, CPU affinity, worker failure
 and panic cancellation, and statistics aggregation. The updated implementation passed all 12 root-run veth integration cases
 with one and two workers in generic/SKB + copy mode. Both workers made progress,
 and forwarding drops were zero in every case.
-Native XDP, zero-copy, repeated restarts on the same queue, and multicore
-throughput scaling remain unverified.
+Native XDP, zero-copy, and repeated restarts on the same queue remain unverified.
+A [comparison against shb with hfast](benchmarks/HFAST_RESULTS.md) measured
+one- and two-worker throughput: at 256 total connections, xdp-http reached
+209,823 and 413,529 median RPS respectively on WSL/veth in generic/SKB + copy mode.
 See [VALIDATION.md](VALIDATION.md) for details.
 
 References: [Linux AF_XDP documentation](https://docs.kernel.org/networking/af_xdp.html),
