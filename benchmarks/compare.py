@@ -39,12 +39,20 @@ def parse_result(tool, output, threads=None):
         assert sum(int(v[f'worker_{i}_completed']) for i in range(threads)) == int(v['completed']), v
     latency = dict(item.split('=') for item in v['latency_us'].split())
     return {'rps': float(v['rps']), 'completed': int(v['completed']),
-            'p50_us': float(latency['p50']), 'p99_us': float(latency['p99'])}
+            'p50_us': float(latency['p50']), 'p99_us': float(latency['p99']),
+            'forwarded_packets': int(v.get('forwarded_packets', 0)),
+            'dispatch_drops': int(v.get('dispatch_drops', 0))}
 
 
 def trial(args):
     if not args.parent_netns or os.readlink('/proc/self/ns/net') == args.parent_netns:
         raise RuntimeError('trial must run in a fresh network namespace')
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    needed = args.connections * 2 + 4096
+    if soft < needed:
+        if hard != resource.RLIM_INFINITY and hard < needed:
+            raise RuntimeError(f'RLIMIT_NOFILE hard limit {hard} is below required {needed}')
+        resource.setrlimit(resource.RLIMIT_NOFILE, (needed, hard))
     out = Path(args.output).resolve()
     out.mkdir(parents=True, exist_ok=True)
     os.chmod(out, 0o755)
@@ -135,6 +143,7 @@ http {{
         command = ['taskset', '-c', client_cpus] + command
         (out / 'command.json').write_text(json.dumps(command, indent=2))
         server_before = process_cpu_seconds(server.pid) if args.server == 'hfast' else None
+        threads_before = thread_cpu_seconds(server.pid, placement) if args.server == 'hfast' else None
         before = resource.getrusage(resource.RUSAGE_CHILDREN)
         with open(out / 'stderr.log', 'w') as errors:
             result = subprocess.run(command, text=True, stdout=subprocess.PIPE, stderr=errors, timeout=args.duration + 20)
@@ -145,6 +154,9 @@ http {{
         values = parse_result(args.tool, result.stdout, args.threads)
         if args.server == 'hfast':
             values['server_cpu_seconds'] = process_cpu_seconds(server.pid) - server_before
+            thread_after = thread_cpu_seconds(server.pid, placement)
+            values['server_worker_cpu_seconds'] = {str(placement[tid][0]): round(thread_after[tid] - before, 4)
+                                                   for tid, before in threads_before.items()}
             actual = {tid: sorted(os.sched_getaffinity(int(tid))) for tid in placement}
             if actual != placement:
                 raise RuntimeError(f'hfast changed affinity during measurement: {actual}')
@@ -169,6 +181,15 @@ def process_cpu_seconds(pid):
     # /proc/PID/stat includes all threads; fields after the final ')' start at 3.
     fields = Path(f'/proc/{pid}/stat').read_text().rsplit(')', 1)[1].split()
     return (int(fields[11]) + int(fields[12])) / os.sysconf('SC_CLK_TCK')
+
+
+def thread_cpu_seconds(pid, placement):
+    ticks = os.sysconf('SC_CLK_TCK')
+    values = {}
+    for tid in placement:
+        fields = Path(f'/proc/{pid}/task/{tid}/stat').read_text().rsplit(')', 1)[1].split()
+        values[tid] = (int(fields[11]) + int(fields[12])) / ticks
+    return values
 
 
 def pin_hfast_workers(pid, cpus):
@@ -202,10 +223,15 @@ def summarize(args, results):
              '| Workers | Connections | shb RPS | xdp-http RPS | xdp-http / shb |',
              '| ---: | ---: | ---: | ---: | ---: |']
     for threads, c in sorted({(v['threads'], v['connections']) for v in results}):
-        med = {tool: statistics.median(v['rps'] for v in results
-                                     if v['tool'] == tool and v['connections'] == c and v['threads'] == threads)
-               for tool in ['shb', 'xdp']}
-        lines.append(f"| {threads} | {c} | {med['shb']:,.0f} | {med['xdp']:,.0f} | {med['xdp']/med['shb']:.2f}× |")
+        samples = {tool: [v['rps'] for v in results
+                           if v['tool'] == tool and v['connections'] == c and v['threads'] == threads]
+                   for tool in ['shb', 'xdp']}
+        med = {tool: statistics.median(values) if len(values) == args.repeats else None
+               for tool, values in samples.items()}
+        shb = f"{med['shb']:,.0f}" if med['shb'] is not None else 'invalid/incomplete'
+        xdp = f"{med['xdp']:,.0f}" if med['xdp'] is not None else 'invalid/incomplete'
+        ratio = f"{med['xdp']/med['shb']:.2f}×" if all(v is not None for v in med.values()) else '—'
+        lines.append(f"| {threads} | {c} | {shb} | {xdp} | {ratio} |")
     lines += ['', 'AF_XDP uses generic/SKB + copy. Native XDP and hardware zero-copy are not measured.',
               f'Client CPU pool: {args.client_cpus}; server CPUs: {args.server_cpus}.',
               'Both clients use the same allowed CPUs and worker count. xdp-http pins individual workers; shb uses OS scheduling within that mask.',
@@ -237,6 +263,7 @@ def benchmark(args):
             metadata['nginx_version'] = run([args.nginx, '-v'], capture_output=True).stderr.strip()
         (out / 'metadata.json').write_text(json.dumps(metadata, indent=2))
         results = []
+        failures = []
         for threads in args.thread_counts:
             for c in args.connection_counts:
                 if c < threads:
@@ -252,11 +279,23 @@ def benchmark(args):
                                    '--output', str(trial_out), '--shb', args.shb, '--xdp', args.xdp,
                                    '--nginx', args.nginx, '--hfast', args.hfast, '--client-cpus', args.client_cpus,
                                    '--server-cpus', args.server_cpus]
-                        run(command, timeout=(1 if repeat == 0 else args.duration) + 40)
+                        try:
+                            run(command, timeout=(1 if repeat == 0 else args.duration) + 40)
+                        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                            if not args.continue_on_error:
+                                raise
+                            failures.append({'threads': threads, 'connections': c, 'tool': tool,
+                                             'round': repeat, 'error': str(error), 'logs': str(trial_out)})
+                            (out / 'failures.json').write_text(json.dumps(failures, indent=2))
+                            print(f'REJECTED t={threads} c={c} {tool} round={repeat}; see {trial_out}', flush=True)
+                            continue
                         if repeat:
                             results.append(json.loads((trial_out / 'result.json').read_text()))
                             (out / 'results.json').write_text(json.dumps(results, indent=2))
+        (out / 'results.json').write_text(json.dumps(results, indent=2))
         summary = summarize(args, results)
+        if failures:
+            summary += f'\nRejected trials: {len(failures)}; see failures.json. Only configurations with all measured trials accepted have a median.\n'
         (out / 'SUMMARY.md').write_text(summary)
         print(summary, flush=True)
         print(f'Results: {out}', flush=True)
@@ -274,6 +313,7 @@ if __name__ == '__main__':
     parser.add_argument('--connections', type=int, default=64)
     parser.add_argument('--duration', type=int, default=5)
     parser.add_argument('--repeats', type=int, default=3)
+    parser.add_argument('--continue-on-error', action='store_true', help='Record rejected trials and continue; never rank incomplete configurations')
     parser.add_argument('--server', choices=['nginx', 'hfast'], default='nginx')
     parser.add_argument('--threads', type=int, default=1, help=argparse.SUPPRESS)
     parser.add_argument('--thread-counts', type=lambda v: [int(n) for n in v.split(',')])

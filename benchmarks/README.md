@@ -71,3 +71,55 @@ are reported by each tool and may use different measurement definitions.
 File capabilities on the generator alone do not grant the benchmark script
 permission to create namespaces and veth devices. The complete benchmark,
 including environment setup, therefore requires sudo.
+
+## Peak throughput with an equal split of physical cores
+
+```sh
+python3 benchmarks/peak.py --plan
+sudo python3 benchmarks/peak.py
+```
+
+The preset groups allowed logical CPUs by physical core and divides those cores
+equally between hfast and the clients. On the development machine (16 physical
+cores, 32 logical CPUs), hfast owns physical cores 0–7 and clients own 8–15.
+No SMT siblings are shared between the two sides.
+
+Two layouts are measured:
+
+- **Physical:** eight server workers and eight client workers, using one logical
+  CPU per physical core. Client CPU representatives are selected to cover all
+  eight buckets of hfast's `CPU % worker_count` reuseport selector. Choosing only
+  even-numbered client CPUs would leave half the buckets unused on this machine.
+- **SMT:** 16 workers on each side, using both siblings of each assigned core.
+
+Each layout sweeps total connection counts 64, 256, 1024, 4096, and 8192, with
+five-second trials repeated three times per tool. The highest median for each
+tool selects a candidate configuration. Both tools are then measured at each
+selected configuration for 15 seconds, repeated three times. The default run
+takes roughly 8–12 minutes, depending on setup, rejected trials, and whether the
+tools select the same configuration.
+
+Failed trials are recorded in `failures.json`, and the sweep continues. A
+configuration is eligible for ranking only when all measured trials pass. A
+failed longer confirmation is explicitly reported and does not become a
+confirmed peak. The final report warns if a selected peak is at a boundary of
+the tested connection range. This finds the best measured configurations within
+the grid, not a mathematically proven global maximum.
+
+Results are written to `benchmark-results/peak-<timestamp>/`, with `plan.json`,
+`sweep.json`, `selected.json`, `confirmed.json`, and `SUMMARY.md`. Each trial also
+records hfast CPU seconds per worker and xdp-http forwarding counts, making
+uneven server utilization and cross-worker traffic visible.
+
+For a wider or longer search:
+
+```sh
+sudo python3 benchmarks/peak.py \
+  --connections 64,256,1024,4096,8192,16384 \
+  --duration 10 --confirm-duration 30 --repeats 5
+```
+
+The preset leaves existing host NIC settings unchanged. It uses the existing
+release binaries, so build them first if sources have changed. Process affinity
+separates the benchmark processes; it does not isolate host interrupts, other
+processes, or scheduling by the WSL host.
