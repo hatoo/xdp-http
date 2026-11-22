@@ -1,7 +1,7 @@
 # Comparing shb and xdp-http
 
-Recorded results: [hfast, one and two workers](HFAST_RESULTS.md) and
-[nginx, one worker](RESULTS.md).
+Recorded results: [equal-core peak throughput search](PEAK_RESULTS.md),
+[hfast, one and two workers](HFAST_RESULTS.md), and [nginx, one worker](RESULTS.md).
 
 Run from the repository root after building the clients and server:
 

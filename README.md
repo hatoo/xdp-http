@@ -135,6 +135,12 @@ Native XDP, zero-copy, and repeated restarts on the same queue remain unverified
 A [comparison against shb with hfast](benchmarks/HFAST_RESULTS.md) measured
 one- and two-worker throughput: at 256 total connections, xdp-http reached
 209,823 and 413,529 median RPS respectively on WSL/veth in generic/SKB + copy mode.
+An [equal-core throughput search](benchmarks/PEAK_RESULTS.md) assigned eight
+physical cores to hfast and eight to each client. With SMT enabled, 16 workers
+and 1024 connections produced a confirmed median of 1,859,103 RPS for xdp-http
+versus 1,567,962 RPS for shb (15 seconds × three trials). This is a WSL/veth
+result with offloads disabled, not a physical-NIC performance claim.
+
 See [VALIDATION.md](VALIDATION.md) for details.
 
 References: [Linux AF_XDP documentation](https://docs.kernel.org/networking/af_xdp.html),
