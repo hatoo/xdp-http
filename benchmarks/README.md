@@ -1,32 +1,39 @@
-# shb と xdp-http の比較
+# Comparing shb and xdp-http
+
+Run from the repository root:
 
 ```sh
-cd /home/hatoo/workspace/xdp-http
 sudo python3 benchmarks/compare.py
 ```
 
-約3分で完了。`benchmark-results/<日時>/SUMMARY.md` に中央値の比較表、
-`results.json` に各測定値、各試行ディレクトリに生ログ・実行コマンド・nginx 設定を保存する。
-いずれかの測定で接続・リクエストエラーが出た場合は中断し、その測定を採用しない。
+The default run takes about three minutes. It saves a median-throughput table in
+`benchmark-results/<timestamp>/SUMMARY.md`, individual measurements in
+`results.json`, and raw logs, commands, and nginx configuration in each trial
+directory. A connection or request error aborts the benchmark; that measurement
+is not accepted.
 
-条件:
+Conditions:
 
-- HTTP/1.1 GET、keep-alive、5-byte の固定応答、nginx 2 workers。
-- 接続数 1 / 16 / 64 / 256。各ツール5秒×3回、実行順を交互に変更し中央値を集計。
-- 接続数ごとに各ツール1秒の試行を先に実行して除外する。これは別プロセス・別名前空間であり、測定接続そのもののウォームアップではない。
-- クライアントは CPU 2 に固定、shb は `-t 1`。nginx は CPU 4,6 に固定。この環境では別物理コア。
-- 両者ともクライアント・サーバーを別ネットワーク名前空間に置き、veth を通る。shb だけ loopback を使う比較にはしない。
-- AF_XDP は generic/SKB + copy。両者とも veth の checksum / segmentation / GRO オフロードを無効化。
-- 毎試行、新しい名前空間と veth を作り、終了時に破棄。ホストの既存 NIC 設定は変更しない。
-- shb は現在の作業ツリーの release ビルド。未コミット変更を含む。バイナリ SHA256・git HEAD・変更概要を記録。
-- xdp-http は `/usr/local/bin/xdp-http` を使用。ビルドし直したら先にインストールを更新する。
+- HTTP/1.1 GET with keep-alive, a fixed 5-byte response, and two nginx workers.
+- Connection counts of 1, 16, 64, and 256. Each tool runs for five seconds, three times per connection count. Execution order alternates, and the report uses median RPS.
+- Each tool first runs a discarded one-second trial at each connection count. This uses a separate process and namespace, so it does not warm up the measured connections themselves.
+- Clients are pinned to CPU 2, with shb using `-t 1`. nginx is pinned to CPUs 4 and 6. These are separate physical cores in the test environment.
+- Both tools communicate over veth between separate client and server network namespaces.
+- AF_XDP uses generic/SKB + copy mode. veth checksum, segmentation, and GRO offloads are disabled for both tools.
+- Every trial creates fresh namespaces and a veth pair, then removes them on exit. Existing host NIC settings are left unchanged.
+- shb uses a release build of the current working tree, including uncommitted changes. Binary SHA256 hashes, the git HEAD, and a change summary are recorded.
+- xdp-http uses `/usr/local/bin/xdp-http`. Update the installed binary before benchmarking a new build.
 
-環境・バイナリは `--client-cpu`、`--server-cpus`、`--shb`、`--xdp`、`--nginx` で変更可能。
-本番計測の長さは `--duration 10 --repeats 5` などで変更できる。
+Override CPU assignments and binaries with `--client-cpu`, `--server-cpus`,
+`--shb`, `--xdp`, and `--nginx`. Adjust measurement duration and repetitions with
+options such as `--duration 10 --repeats 5`.
 
-これは WSL / veth 上の比較であり、実 NIC の native XDP / zero-copy 性能には一般化できない。
-サーバー側の上限にも影響される。CPU 秒はクライアントプロセスとそのスレッドのみで、
-全 softirq やサーバーの負荷は含まない。レイテンシは各ツールの報告値で、定義差がありうる。
+This is a WSL/veth comparison. It does not establish native XDP or zero-copy
+performance on physical NICs. Server capacity can also limit throughput.
+CPU seconds cover the client process and its threads, excluding server work and
+some softirq processing. Latencies are reported by each tool and may use
+different measurement definitions.
 
-本体への file capabilities だけでは、名前空間と veth を作るこのスクリプト全体には権限が足りない。
-そのため環境作成を含む測定には sudo が必要。
+File capabilities on the generator alone do not grant the benchmark script
+permission to create namespaces and veth devices. The complete benchmark,
+including environment setup, therefore requires sudo.

@@ -1,16 +1,31 @@
-# 比較結果の分析
+# Benchmark analysis
 
-ユーザー実行の測定結果。HTTP/1.1 keep-alive、5-byte応答、nginx、クライアント1コア、各5秒×3回。各列は3回の中央値。
+Results from a user-run benchmark: HTTP/1.1 keep-alive, a 5-byte response, nginx,
+one client CPU, and three five-second trials. Each column shows the median of
+three measurements.
 
-| 接続数 | shb RPS | xdp-http RPS | xdp / shb | shb p99 µs | xdp p99 µs | shb CPU秒 | xdp CPU秒 |
+| Connections | shb RPS | xdp-http RPS | xdp / shb | shb p99 µs | xdp p99 µs | shb CPU seconds | xdp CPU seconds |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 1 | 10,000 | 16,244 | 1.62× | 194 | 119 | 2.32 | 5.02 |
 | 16 | 85,630 | 101,509 | 1.19× | 548 | 322 | 5.01 | 5.02 |
 | 64 | 91,787 | 134,670 | 1.47× | 1,539 | 1,290 | 4.98 | 5.00 |
 | 256 | 80,323 | 140,686 | 1.75× | 6,168 | 3,399 | 4.99 | 5.01 |
 
-今回の条件では全接続数で xdp-http の RPS が高かった。1接続では xdp-http は busy-poll によりほぼ1コアを使い、shb の CPU秒は約半分なので、同じ CPU 消費量での比較ではない。16接続以上では両者ともクライアント CPU秒はほぼ5秒。
+Under these conditions, xdp-http achieved higher RPS at every connection count.
+At one connection, xdp-http used almost a full CPU core through busy-polling,
+while shb consumed about half as much CPU time. This is therefore not a comparison
+at equal CPU consumption. At 16 connections and above, both clients consumed
+approximately five CPU seconds per trial.
 
-測定は WSL/veth、generic/SKB + copy、両者オフロード無効。実NIC・native XDP・zero-copy、デフォルトのオフロード有効環境、多コアの性能には一般化しない。レイテンシは各ツールの報告値で測定定義の差がありうる。サーバー負荷や全softirq CPU量は計測していないため、性能差の原因はこの測定だけでは断定できない。
+The measurements used WSL/veth, generic/SKB + copy mode, and disabled offloads
+for both tools. They do not establish relative performance on physical NICs,
+with native XDP or zero-copy, with default offload settings, or across multiple
+cores. Latencies are each tool's reported values and may differ in their
+measurement definitions. Server load and total softirq CPU usage were not
+measured, so these results alone do not establish the cause of the performance gap.
 
-shb は現在の未コミット変更を含む作業ツリーの release ビルド。測定スクリプトは compare.py。測定時の git HEAD は e62fec25144ebb96ca3e25982025cb55f74160d1 で、FD テーブル事前確保の未コミット変更を含む。生ログは公開リポジトリに含めていない。
+shb was built in release mode from a working tree with uncommitted changes.
+The benchmark script is [compare.py](compare.py). At measurement time, shb's git
+HEAD was `e62fec25144ebb96ca3e25982025cb55f74160d1`, with an uncommitted change
+that preallocates the file descriptor table. Raw logs are not included in the
+public repository.

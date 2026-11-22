@@ -1,41 +1,51 @@
-# 検証記録
+# Validation record
 
-2026-11-22、この作業環境で実行。
+Checks performed in the development environment on 2026-11-22:
 
-- `cargo test --locked`: 9 件成功。分割 HTTP 応答、全分割境界、Content-Length、chunked/trailer、FIN 区切り、途中切断、曖昧な framing、ヘッダー上限、大きな本文、ポートの一意性と再利用待ちを検査。
-- `cargo clippy --all-targets --locked -- -D warnings`: 成功。
-- `cargo build --release --locked`: 成功。
-- `target/release/xdp-http --help`: 成功。
-- `bash -n scripts/smoke.sh`: 成功。
+- `cargo test --locked`: nine tests passed, covering fragmented HTTP responses, every split boundary, Content-Length, chunked encoding and trailers, FIN framing, truncation, ambiguous framing, header limits, large bodies, and source-port uniqueness and reuse delays.
+- `cargo clippy --all-targets --locked -- -D warnings`: passed.
+- `cargo build --release --locked`: passed.
+- `target/release/xdp-http --help`: passed.
+- `bash -n scripts/smoke.sh`: passed.
 
-実通信テストとして `unshare --user --map-root-user --net bash scripts/smoke.sh` を実行。
-veth 作成、オフロード設定、HTTP fixture 起動、インターフェース情報取得と UMEM 初期化まで進んだが、
-libbpf の BPF ロードが `Operation not permitted` となり AF_XDP ソケット作成が失敗した。
-ホストの `kernel.unprivileged_bpf_disabled` は 2。通常の `sudo -n true` はパスワードが必要で失敗。
+An integration test was attempted with
+`unshare --user --map-root-user --net bash scripts/smoke.sh`.
+veth creation, offload configuration, HTTP fixture startup, interface queries,
+and UMEM initialization succeeded. However, libbpf failed to load BPF programs
+with `Operation not permitted`, preventing AF_XDP socket creation.
+The host had `kernel.unprivileged_bpf_disabled=2`, and `sudo -n true` failed
+because a password was required.
 
-## ユーザーによる root 権限での実通信確認
+## User-run integration tests with root privileges
 
-`sudo unshare --net bash scripts/smoke.sh` の共有ログで、generic/SKB + copy モードの以下を確認。
+Logs shared from `sudo unshare --net bash scripts/smoke.sh` initially confirmed
+these results in generic/SKB + copy mode:
 
-| 応答 | 完了数 | リクエストエラー | 接続エラー |
+| Response framing | Completed | Request errors | Connection errors |
 | --- | ---: | ---: | ---: |
 | Content-Length | 6419 | 0 | 0 |
 | chunked / trailer | 6281 | 0 | 0 |
-| 接続終了区切り | 2074 | 0 | 0 |
+| Connection close | 2074 | 0 | 0 |
 
-bpffs 不在のため libxdp は dispatcher なしの単一プログラムにフォールバックしたが、上記3ケースは成功。
-4ケース目の起動は `Device or resource busy (os error 16)` で失敗し、旧スクリプトの集計読み取りも `KeyError` で失敗した。
-正確な EBUSY の発生箇所はログだけでは未特定。依存ライブラリのコードには socket drop 時の削除・detach 処理がある。
+Because bpffs was unavailable, libxdp fell back to a single program without a
+dispatcher. These three cases passed. Startup of the fourth case failed with
+`Device or resource busy (os error 16)`, and the original script then failed
+with `KeyError` while reading the missing statistics.
+The logs do not identify the exact source of EBUSY. The dependency code includes
+socket deletion and XDP detach handling when a socket is dropped.
 
-再利用による干渉を避けるため、スクリプトをケースごとに新しいネットワーク名前空間・veth・サーバーを作成する構成に変更。
-起動失敗と期待するリクエストエラーを明示的に区別し、エラー種別・集計の整合性も検査する。
-検査ロジックの Python テスト3件と bash 構文検査は成功。
+To avoid interference from resource reuse, the script was changed to create a
+fresh network namespace, veth pair, and server for each case. It now distinguishes
+startup failures from expected request errors and checks error types and
+statistics consistency. All three Python tests for the validation logic and the
+shell syntax check passed.
 
-### 修正版の全ケース成功
+### All cases passed with the revised script
 
-ユーザーが修正版を root 権限で実行し、共有ログの末尾で `AF_XDP smoke tests passed` を確認。
+The user ran the revised script as root. The shared log ended with
+`AF_XDP smoke tests passed`.
 
-| ケース | 送信開始 | 完了 | リクエストエラー | タイムアウト |
+| Case | Started | Completed | Request errors | Timeouts |
 | --- | ---: | ---: | ---: | ---: |
 | `/` | 6330 | 6330 | 0 | 0 |
 | `/chunked` | 6125 | 6125 | 0 | 0 |
@@ -44,16 +54,21 @@ bpffs 不在のため libxdp は dispatcher なしの単一プログラムにフ
 | `/reset` | 2449 | 0 | 2449 | 0 |
 | `/stall` | 2 | 0 | 2 | 2 |
 
-全ケースで接続エラーは0。後半3ケースの非ゼロ終了と `no HTTP responses completed` は期待どおり。
-正常応答の完了、途中切断・RSTの失敗判定、タイムアウト、集計整合性を実通信で確認できた。
-bpffs 不在の警告は残るが、単一プログラムへのフォールバックで全ケースが成功した。
+Connection errors were zero in every case. The nonzero exit statuses and
+`no HTTP responses completed` messages in the last three cases were expected.
+The tests verified response completion, truncated-response and RST detection,
+timeouts, and consistent accounting over real AF_XDP traffic.
+The bpffs warnings remained, but all cases passed using the single-program fallback.
 
-**generic/SKB + copy モードの veth 実通信テストは成功。同一キューの連続再起動、native XDP、zero-copy は未確認。上記は Python fixture に対する機能確認であり、性能ベンチマークではない。**
-以下をホスト root 権限で実行すると、成功応答とエラーケースを自動検査できる。
+**The veth integration tests passed in generic/SKB + copy mode. Repeated restarts
+on the same queue, native XDP, and zero-copy remain unverified. These tests use a
+Python fixture to check functionality; they are not performance benchmarks.**
+
+To run the success and failure cases with host root privileges, execute this
+command from the repository root:
 
 ```sh
-cd /home/hatoo/workspace/xdp-http
 sudo unshare --net bash scripts/smoke.sh
 ```
 
-この検証は専用ネットワーク名前空間で行い、既存のホスト NIC は変更しない。
+The tests use dedicated network namespaces and do not modify existing host NICs.
