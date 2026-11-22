@@ -35,6 +35,7 @@ jobs:
           cargo test --locked --release
       - name: Independent HTTP/2 and HTTP/3 interoperability
         run: |
+          .venv/bin/python -m unittest discover -s tests -p 'test_h2_server.py' -v
           XDP_HTTP_H2_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release hyper_h2_interoperability -- --ignored --nocapture
           XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release aioquic_interoperability -- --ignored --nocapture
       - name: Build and identify the smoke-test binary
