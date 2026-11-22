@@ -72,3 +72,34 @@ sudo unshare --net bash scripts/smoke.sh
 ```
 
 The tests use dedicated network namespaces and do not modify existing host NICs.
+
+## Parallel worker implementation
+
+The `--threads` / `--cpus` implementation adds independent per-queue workers,
+disjoint source-port pools, TCP steering between workers, ARP reply sharing,
+a common start time, coordinated drain, and merged statistics and histograms.
+
+- `cargo test --locked`: 20 tests passed, including port ownership across 2, 3,
+  7, and 64 workers, steering across all source ports, bounded forwarding,
+  ARP behavior, affinity, common epochs, error/panic cancellation, and aggregation.
+- `cargo clippy --all-targets --locked -- -D warnings`: passed.
+- `cargo build --release --locked`: passed.
+- Python smoke-result validation: four tests passed.
+- A two-queue veth pair was successfully created in a user/network namespace.
+
+The smoke suite now runs all six cases with one and two workers, using a fresh
+namespace per trial. It checks per-worker progress, aggregate totals, and zero
+forwarding drops. The previous root-run results above apply to the earlier
+single-worker implementation. The updated suite has not yet been run with host
+root privileges; `sudo -n true` still requires a password in the agent environment.
+No multicore performance improvement is claimed before measurement.
+
+Run the rebuilt binary directly through the smoke script:
+
+```sh
+sudo unshare --net bash scripts/smoke.sh
+```
+
+This uses `target/release/xdp-http`; updating `/usr/local/bin/xdp-http` or its
+file capabilities is not required for the root-run smoke tests. For normal use,
+reinstall the rebuilt binary and reapply file capabilities after replacing it.

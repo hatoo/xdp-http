@@ -3,9 +3,10 @@
 import sys
 
 
-def check(path, status, output):
+def check(path, status, output, threads=1):
     values = dict(line.split(': ', 1) for line in output.splitlines() if ': ' in line)
-    required = {'started', 'completed', 'request_errors', 'connect_errors', 'timeouts', 'status_2xx'}
+    required = {'started', 'completed', 'request_errors', 'connect_errors', 'timeouts', 'status_2xx', 'threads', 'dispatch_drops'}
+    required.update(f'worker_{i}_{field}' for i in range(threads) for field in ('started', 'completed'))
     missing = required - values.keys()
     if missing:
         raise ValueError(f'{path}: missing HTTP statistics ({", ".join(sorted(missing))}); '
@@ -19,12 +20,18 @@ def check(path, status, output):
         valid = (status == 1 and v['completed'] == 0 and v['request_errors'] > 0
                  and v['connect_errors'] == 0 and v['started'] == v['request_errors']
                  and (v['timeouts'] > 0 if path == '/stall' else v['timeouts'] == 0))
+    valid = valid and all(v[f'worker_{i}_started'] > 0 for i in range(threads))
+    if path in ('/', '/chunked', '/close'):
+        valid = valid and all(v[f'worker_{i}_completed'] > 0 for i in range(threads))
+    valid = valid and sum(v[f'worker_{i}_started'] for i in range(threads)) == v['started']
+    valid = valid and sum(v[f'worker_{i}_completed'] for i in range(threads)) == v['completed']
+    valid = valid and v['threads'] == threads and v['dispatch_drops'] == 0
     if not valid:
         raise ValueError(f'{path}: unexpected exit status {status} or statistics: {v}')
 
 
 if __name__ == '__main__':
     try:
-        check(sys.argv[1], int(sys.argv[2]), sys.stdin.read())
+        check(sys.argv[1], int(sys.argv[2]), sys.stdin.read(), int(sys.argv[3]))
     except ValueError as error:
         sys.exit(str(error))

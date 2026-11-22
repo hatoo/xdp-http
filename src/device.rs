@@ -24,6 +24,7 @@ pub struct XdpDevice {
     refill: Vec<FrameDesc>,
     scratch: [FrameDesc; BATCH],
     packets: VecDeque<Vec<u8>>,
+    dispatch: Option<crate::dispatch::Dispatch>,
 }
 
 impl XdpDevice {
@@ -61,9 +62,20 @@ impl XdpDevice {
             refill: frames,
             scratch: [FrameDesc::default(); BATCH],
             packets: VecDeque::new(),
+            dispatch: None,
         };
         device.service()?;
         Ok(device)
+    }
+
+    pub fn set_dispatch(&mut self, dispatch: crate::dispatch::Dispatch) {
+        self.dispatch = Some(dispatch);
+    }
+
+    pub fn dispatch_stats(&self) -> (u64, u64) {
+        self.dispatch
+            .as_ref()
+            .map_or((0, 0), |d| (d.forwarded, d.dropped))
     }
 
     pub fn service(&mut self) -> Result<()> {
@@ -86,8 +98,24 @@ impl XdpDevice {
             let n = unsafe { self.rx.consume(&mut self.scratch) };
             for frame in &self.scratch[..n] {
                 let bytes = unsafe { self.umem.data(frame) }.contents().to_vec();
-                self.packets.push_back(bytes);
+                if let Some(dispatch) = &mut self.dispatch {
+                    if let Some(bytes) = dispatch.route(bytes) {
+                        self.packets.push_back(bytes);
+                    }
+                } else {
+                    self.packets.push_back(bytes);
+                }
                 self.refill.push(*frame);
+            }
+        }
+        // Bound each turn so channel traffic cannot starve ring recycling.
+        if let Some(dispatch) = &self.dispatch {
+            for _ in self.packets.len()..BATCH {
+                if let Some(packet) = dispatch.receive() {
+                    self.packets.push_back(packet);
+                } else {
+                    break;
+                }
             }
         }
         // SAFETY: refill contains only never-submitted or consumed RX frames.

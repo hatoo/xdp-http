@@ -10,8 +10,10 @@ fi
 # Each case owns its network namespace, XDP attachment, and TCP tuples. Closing
 # an AF_XDP socket can leave deferred kernel teardown behind on a reused queue.
 if [[ $# == 0 ]]; then
-    for path in / /chunked /close /truncated /reset /stall; do
-        unshare --net bash scripts/smoke.sh --case "$path"
+    for threads in 1 2; do
+        for path in / /chunked /close /truncated /reset /stall; do
+            XDP_HTTP_THREADS="$threads" unshare --net bash scripts/smoke.sh --case "$path"
+        done
     done
     echo 'AF_XDP smoke tests passed'
     exit 0
@@ -26,10 +28,12 @@ case "$path" in
     /truncated|/reset|/stall) connections=2 ;;
     *) echo "Unknown test case: $path" >&2; exit 2 ;;
 esac
-echo "Testing $path in a fresh network namespace" >&2
+threads=${XDP_HTTP_THREADS:-1}
+echo "Testing $path with $threads workers in a fresh network namespace" >&2
 bin=${XDP_HTTP_BIN:-target/release/xdp-http}
 test -x "$bin"
-ip link add xdp-client type veth peer name xdp-server
+ip link add xdp-client numrxqueues "$threads" numtxqueues "$threads" \
+    type veth peer name xdp-server numrxqueues "$threads" numtxqueues "$threads"
 ip link set lo up
 ip link set xdp-client up
 ip link set xdp-server up
@@ -55,6 +59,6 @@ PY
 status=0
 result=$("$bin" --interface xdp-client --source 198.18.0.1/24 \
     --target 198.18.0.2 --port 8080 --connections "$connections" \
-    --duration 1 --timeout 1 --path "$path") || status=$?
+    --threads "$threads" --duration 1 --timeout 1 --path "$path") || status=$?
 echo "$result"
-python3 scripts/check_smoke.py "$path" "$status" <<< "$result"
+python3 scripts/check_smoke.py "$path" "$status" "$threads" <<< "$result"

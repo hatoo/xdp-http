@@ -35,11 +35,57 @@ sudo target/release/xdp-http \
 - `--source` must be an unused IPv4 address reserved for smoltcp. Do not assign the same address to Linux.
 - Bring the NIC up beforehand and set its MTU to at least 1500. The MAC address is read from the interface.
 - The default is generic/SKB + copy mode. Use `--native` for driver mode or `--native --zero-copy` to require zero-copy. Unsupported modes fail rather than silently falling back.
-- The default RX queue is 0; select another with `--queue N`. Configure RSS or NIC filters so that IPv4/TCP responses and ARP reach that queue. A dedicated NIC with a single queue makes initial testing easier.
+- The first RX queue is 0; select another with `--queue N`. Each worker owns one consecutive queue. Configure RSS or NIC filters so that IPv4/TCP responses and ARP reach the bound queues. Packets landing on an unbound queue cannot be recovered by software steering.
 - For destinations outside the local subnet, specify a gateway, such as `--gateway 192.0.2.1`.
 - The process needs permission to load BPF programs, administer the network, and lock UMEM. Run the initial test as root. If UMEM initialization fails, also check the memlock limit.
 
 Run `target/release/xdp-http --help` for all options.
+
+## Multiple cores
+
+Use `--threads N` (default: 1, maximum: 64) to start N workers. `--connections`
+is the total across all workers, split evenly with the remainder assigned to
+lower worker IDs. The thread count must not exceed the connection count.
+
+```sh
+sudo target/release/xdp-http \
+  --interface eth1 --source 192.0.2.10/24 \
+  --target 192.0.2.20 --port 8080 \
+  --threads 4 --cpus 2,4,6,8 --connections 256 --duration 10
+```
+
+The NIC must have RX and TX queues `--queue` through `--queue + N - 1`
+available. This example binds queues 0–3. Configure the dedicated NIC's queue
+count and RSS table before starting; xdp-http does not change NIC settings.
+A single-queue interface cannot run multiple workers. For local testing, the
+smoke script creates a veth pair with the required queue count.
+
+`--cpus` pins each worker to the corresponding CPU ID. Supply exactly N distinct
+IDs from the process's allowed affinity mask. Without it, Linux schedules the
+workers within the inherited affinity mask. Running with a one-CPU `taskset`
+mask still limits all workers to that CPU.
+
+Each worker owns its UMEM, AF_XDP rings, smoltcp stack, sockets, and counters.
+All workers share the source IP and MAC, but use disjoint source-port pools:
+worker i owns ports `1024 + i + k * N`. TCP packets arriving on a different
+worker's RX queue are forwarded to their owner through bounded channels.
+ARP replies are shared so all stacks can resolve neighbors; ARP requests are
+answered only by the receiving worker. This avoids requiring an RSS mapping
+that exactly matches the port partition, at the cost of packet copies and
+cross-thread communication. RSS must still route traffic to bound queues.
+
+Workers use a common start time. Final RPS is total completed requests divided
+by the common elapsed wall time; latency histograms are merged before computing
+percentiles. A worker that finishes its requests keeps polling and forwarding
+until all workers finish. Worker failures stop new requests in the other workers
+and cause a nonzero exit after cleanup.
+
+Output includes `threads`, per-worker started/completed counts,
+`forwarded_packets` (including ARP reply copies), and `dispatch_drops` for full
+or disconnected forwarding channels. Packet queues are bounded at 4096 entries
+per worker. Forwarding drops may trigger TCP retransmissions or timeouts.
+UMEM allocation is approximately 16 MiB per worker, in addition to TCP buffers.
+Multiple workers increase the required memory and memlock allowance.
 
 ## Isolated integration tests
 
@@ -51,7 +97,9 @@ and IP addresses are left unchanged.
 sudo unshare --net bash scripts/smoke.sh
 ```
 
-The script checks successful responses with Content-Length, chunked encoding,
+The script runs each case with one worker and two workers (12 trials total).
+It checks that every worker starts requests, verifies aggregate counters, and
+rejects forwarding drops. It checks successful responses with Content-Length, chunked encoding,
 and connection-close framing, plus error accounting for truncated responses,
 RSTs, and timeouts. It disables veth transmit checksum and GSO offloads so that
 AF_XDP receives packets with completed checksums. Depending on host settings,
@@ -60,7 +108,7 @@ root inside a user namespace alone may not have permission to load BPF programs.
 ## Features and measurement semantics
 
 - IPv4 and HTTP/1.1 GET. DNS, TLS, HTTP/2, IPv6, VLANs, and HTTP pipelining are not supported.
-- One thread and one RX queue. This is a closed-loop generator: each connection waits for the entire response before sending its next request. The event loop busy-polls.
+- One RX queue per worker. This is a closed-loop generator: each connection waits for the entire response before sending its next request. The event loop busy-polls.
 - Keep-alive is enabled by default. Use `--no-keepalive` to reconnect for every request.
 - Supports Content-Length, chunked encoding with extensions and trailers, and response termination by FIN. Bodies are streamed without retaining their contents. HTTP/1.0 connections are not reused.
 - Headers are limited to 32 KiB and 128 fields; trailers are limited to 32 KiB in total. Ambiguous Content-Length / Transfer-Encoding framing is rejected.
@@ -77,10 +125,14 @@ not make the entire application copy-free. Measure performance on your target NI
 
 ## Validation
 
-The build, nine Rust unit tests, Clippy, and three Python tests for smoke-test
-result validation passed. A user-run test with root privileges also passed all
-six veth integration cases in generic/SKB + copy mode. Native XDP, zero-copy,
-and repeated restarts on the same queue remain unverified.
+The parallel implementation passes 20 Rust tests, Clippy, the release build,
+and four Python tests for smoke-test validation. Tests cover port partitioning,
+TCP steering, ARP sharing, channel backpressure, CPU affinity, worker failure
+and panic cancellation, and statistics aggregation. The previous single-worker
+implementation passed six root-run veth integration cases in generic/SKB + copy
+mode. The updated one/two-worker integration suite still needs a root-run check.
+Native XDP, zero-copy, repeated restarts on the same queue, and multicore
+throughput scaling remain unverified.
 See [VALIDATION.md](VALIDATION.md) for details.
 
 References: [Linux AF_XDP documentation](https://docs.kernel.org/networking/af_xdp.html),
