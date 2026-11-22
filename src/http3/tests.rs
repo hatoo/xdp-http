@@ -108,6 +108,11 @@ fn aioquic_interoperability() {
             } else {
                 assert_eq!((stats.completed, stats.errors), (4, 0), "{path}");
             }
+            assert_eq!(
+                hist.len(),
+                stats.completed,
+                "one sample per response: {path}"
+            );
         }
     }
 }
@@ -149,5 +154,146 @@ fn malformed_control_streams_and_push_are_rejected() {
             proto::UniReader::default().feed(&bytes).is_err(),
             "{bytes:?}"
         );
+    }
+}
+
+fn polling_client() -> Client {
+    Client::new(
+        crate::tls::config(b"h3", true).unwrap(),
+        "localhost",
+        Duration::from_secs(30),
+    )
+    .unwrap()
+}
+
+fn pending_request(start: Instant) -> Request {
+    Request {
+        start,
+        sent: 0,
+        stopped: false,
+        response: proto::ResponseReader::default(),
+    }
+}
+
+#[test]
+fn expiration_handles_gaps_equal_starts_and_exact_deadlines() {
+    let mut c = polling_client();
+    let start = Instant::now();
+    let timeout = Duration::from_millis(10);
+    let mut stats = Stats::default();
+    let mut hist = Histogram::new(3).unwrap();
+    for (id, millis) in [(0, 0), (4, 1), (8, 1), (12, 1), (16, 5)] {
+        c.requests
+            .insert(id, pending_request(start + Duration::from_millis(millis)));
+    }
+    // Completion/reset may remove a newer request before the oldest expires.
+    c.requests.remove(&4);
+    for (millis, remaining, expired) in [
+        (9, vec![0, 8, 12, 16], 0),
+        (10, vec![8, 12, 16], 1),
+        (11, vec![16], 3),
+        (11, vec![16], 3),
+        (14, vec![16], 3),
+        (15, vec![], 4),
+        (16, vec![], 4),
+    ] {
+        c.poll(
+            start + Duration::from_millis(millis),
+            false,
+            &[],
+            0,
+            timeout,
+            &mut stats,
+            &mut hist,
+        )
+        .unwrap();
+        assert_eq!(c.requests.keys().copied().collect::<Vec<_>>(), remaining);
+        assert_eq!((stats.errors, stats.timeouts), (expired, expired));
+        assert_eq!((stats.completed, hist.len()), (0, 0));
+    }
+}
+
+#[test]
+fn goaway_rejections_are_removed_before_expiration() {
+    let mut c = polling_client();
+    let start = Instant::now();
+    for id in [0, 4, 8] {
+        c.requests.insert(id, pending_request(start));
+    }
+    c.goaway = Some(4);
+    let mut stats = Stats::default();
+    let mut hist = Histogram::new(3).unwrap();
+    for _ in 0..2 {
+        assert!(
+            !c.poll(
+                start + Duration::from_millis(10),
+                false,
+                &[],
+                0,
+                Duration::from_millis(10),
+                &mut stats,
+                &mut hist,
+            )
+            .unwrap()
+        );
+        assert_eq!(c.active(), 0);
+        assert_eq!((stats.errors, stats.timeouts), (3, 1));
+        assert_eq!((stats.completed, hist.len()), (0, 0));
+    }
+}
+
+#[test]
+fn critical_stream_uniqueness_is_checked_after_fragmented_types_arrive() {
+    for duplicate in [0u8, 2, 3] {
+        let mut c = polling_client();
+        for (id, kind) in [(3, 0), (7, 2), (11, 3)] {
+            let mut reader = proto::UniReader::default();
+            reader.feed(&[kind]).unwrap();
+            c.uni.insert(id, reader);
+        }
+        // Unknown types can repeat, even when their values do not fit a mask.
+        let mut unknown = Vec::new();
+        proto::put_varint(&mut unknown, (1 << 62) - 1);
+        for id in [15, 19] {
+            let mut reader = proto::UniReader::default();
+            reader.feed(&unknown).unwrap();
+            c.uni.insert(id, reader);
+        }
+        let mut reader = proto::UniReader::default();
+        reader.feed(&[0x40]).unwrap(); // Incomplete two-byte type varint.
+        c.uni.insert(23, reader);
+        let mut stats = Stats::default();
+        let mut hist = Histogram::new(3).unwrap();
+        let now = Instant::now();
+        for _ in 0..2 {
+            c.poll(
+                now,
+                false,
+                &[],
+                0,
+                Duration::from_secs(1),
+                &mut stats,
+                &mut hist,
+            )
+            .unwrap();
+        }
+        c.uni.get_mut(&23).unwrap().feed(&[duplicate]).unwrap();
+        let error = c
+            .poll(
+                now,
+                false,
+                &[],
+                0,
+                Duration::from_secs(1),
+                &mut stats,
+                &mut hist,
+            )
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("duplicate critical HTTP/3 stream")
+        );
+        assert_eq!((stats.errors, stats.timeouts, hist.len()), (0, 0, 0));
     }
 }

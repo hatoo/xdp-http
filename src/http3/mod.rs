@@ -111,13 +111,19 @@ impl Client {
                 Event::Finished { id, reset } => finished.push((id, reset)),
             }
         }
-        let mut kinds = std::collections::BTreeSet::new();
+        // Only these three kinds must be unique. Keep checking readers whose
+        // type may just have arrived, without allocating a set on every poll.
+        let mut kinds = 0u8;
         for reader in self.uni.values() {
-            if reader.critical() {
-                ensure!(
-                    kinds.insert(reader.kind()),
-                    "duplicate critical HTTP/3 stream"
-                );
+            if let Some(
+                kind @ (proto::STREAM_CONTROL
+                | proto::STREAM_QPACK_ENCODER
+                | proto::STREAM_QPACK_DECODER),
+            ) = reader.kind()
+            {
+                let bit = 1 << kind;
+                ensure!(kinds & bit == 0, "duplicate critical HTTP/3 stream");
+                kinds |= bit;
             }
         }
         // Handle GOAWAY before completing any streams from the same datagram.
@@ -144,14 +150,14 @@ impl Client {
                 bail!("peer closed a critical HTTP/3 stream");
             }
         }
-        let expired: Vec<_> = self
-            .requests
-            .iter()
-            .filter(|(_, r)| now.duration_since(r.start) >= timeout)
-            .map(|(&id, _)| id)
-            .collect();
-        for id in expired {
-            self.requests.remove(&id);
+        // Client stream IDs and request starts increase together. Completed,
+        // reset and GOAWAY-rejected requests have already left the map, so the
+        // oldest remaining entry is enough to decide whether any are due.
+        while let Some((&id, r)) = self.requests.first_key_value() {
+            if now.duration_since(r.start) < timeout {
+                break;
+            }
+            self.requests.pop_first();
             stats.errors += 1;
             stats.timeouts += 1;
             self.quic.retire(id, proto::H3_REQUEST_CANCELLED);
