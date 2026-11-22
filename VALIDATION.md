@@ -90,9 +90,9 @@ a common start time, coordinated drain, and merged statistics and histograms.
 The smoke suite now runs all six cases with one and two workers, using a fresh
 namespace per trial. It checks per-worker progress, aggregate totals, and zero
 forwarding drops. The previous root-run results above apply to the earlier
-single-worker implementation. The updated suite has not yet been run with host
-root privileges; `sudo -n true` still requires a password in the agent environment.
-No multicore performance improvement is claimed before measurement.
+single-worker implementation. The user subsequently ran the updated suite with
+host root privileges; all 12 cases passed. No multicore throughput improvement
+is claimed from this functional test.
 
 Run the rebuilt binary directly through the smoke script:
 
@@ -103,3 +103,34 @@ sudo unshare --net bash scripts/smoke.sh
 This uses `target/release/xdp-http`; updating `/usr/local/bin/xdp-http` or its
 file capabilities is not required for the root-run smoke tests. For normal use,
 reinstall the rebuilt binary and reapply file capabilities after replacing it.
+
+### Parallel integration results
+
+The shared log ended with `AF_XDP smoke tests passed`. All cases had zero
+connection errors and zero `dispatch_drops`.
+
+| Workers | Case | Completed | Request errors | Timeouts | Forwarded packets |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 1 | `/` | 6922 | 0 | 0 | 0 |
+| 1 | `/chunked` | 6716 | 0 | 0 | 0 |
+| 1 | `/close` | 2216 | 0 | 0 | 0 |
+| 1 | `/truncated` | 0 | 2388 | 0 | 0 |
+| 1 | `/reset` | 0 | 2539 | 0 | 0 |
+| 1 | `/stall` | 0 | 2 | 2 | 0 |
+| 2 | `/` | 6502 | 0 | 0 | 3239 |
+| 2 | `/chunked` | 6398 | 0 | 0 | 3206 |
+| 2 | `/close` | 2101 | 0 | 0 | 4178 |
+| 2 | `/truncated` | 0 | 2440 | 0 | 4801 |
+| 2 | `/reset` | 0 | 2503 | 0 | 4506 |
+| 2 | `/stall` | 0 | 2 | 2 | 3 |
+
+For the two-worker Content-Length case, workers 0 and 1 completed 3268 and 3234
+requests respectively. Both workers also made progress in every other case.
+The forwarding path was exercised, with no reported forwarding drops. Truncation,
+RST, and timeout cases exited with the expected failure status and consistent
+aggregate counts. The bpffs warnings remained, but libxdp's single-program
+fallback supported both AF_XDP queues successfully.
+
+These runs used the Python fixture and short durations to check correctness.
+The small RPS differences between one and two workers do not establish multicore
+scaling; a separate benchmark with adequate server capacity is still required.

@@ -128,9 +128,9 @@ not make the entire application copy-free. Measure performance on your target NI
 The parallel implementation passes 20 Rust tests, Clippy, the release build,
 and four Python tests for smoke-test validation. Tests cover port partitioning,
 TCP steering, ARP sharing, channel backpressure, CPU affinity, worker failure
-and panic cancellation, and statistics aggregation. The previous single-worker
-implementation passed six root-run veth integration cases in generic/SKB + copy
-mode. The updated one/two-worker integration suite still needs a root-run check.
+and panic cancellation, and statistics aggregation. The updated implementation passed all 12 root-run veth integration cases
+with one and two workers in generic/SKB + copy mode. Both workers made progress,
+and forwarding drops were zero in every case.
 Native XDP, zero-copy, repeated restarts on the same queue, and multicore
 throughput scaling remain unverified.
 See [VALIDATION.md](VALIDATION.md) for details.
