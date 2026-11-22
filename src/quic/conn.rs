@@ -2443,6 +2443,10 @@ impl Connection {
 #[cfg(test)]
 #[allow(dead_code)] // Upstream fixtures retained for transport regression tests.
 impl Connection {
+    pub(crate) fn test_connected(&mut self) {
+        self.connected = true;
+    }
+
     /// Packet-packing fixture: known traffic keys, without a TLS handshake.
     pub(crate) fn test_data_sender(&mut self, window: u64, probe: bool) {
         self.discard_space(Space::Initial);

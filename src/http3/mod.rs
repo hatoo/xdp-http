@@ -21,6 +21,10 @@ struct Request {
 pub struct Client {
     quic: Connection,
     requests: BTreeMap<u64, Request>,
+    // May remain true until the next flush after a request is removed or stopped.
+    has_unsent_requests: bool,
+    #[cfg(test)]
+    request_write_visits: usize,
     uni: BTreeMap<u64, proto::UniReader>,
     init: Vec<(Option<u64>, Vec<u8>, usize)>,
     goaway: Option<u64>,
@@ -43,6 +47,9 @@ impl Client {
         Ok(Self {
             quic,
             requests: BTreeMap::new(),
+            has_unsent_requests: false,
+            #[cfg(test)]
+            request_write_visits: 0,
             uni: BTreeMap::new(),
             init: vec![
                 (None, proto::control_stream_prelude(), 0),
@@ -60,6 +67,7 @@ impl Client {
     pub fn fail(&mut self, stats: &mut Stats) {
         stats.errors += self.requests.len() as u64;
         self.requests.clear();
+        self.has_unsent_requests = false;
     }
     pub fn receive(&mut self, bytes: &mut [u8], now: Instant) -> Result<()> {
         self.quic.handle_datagram(now, bytes)
@@ -158,6 +166,7 @@ impl Client {
             self.last_progress = now;
         }
         if self.goaway.is_some() && self.active() == 0 {
+            self.has_unsent_requests = false;
             return Ok(false);
         }
         if self.quic.connected() {
@@ -178,6 +187,7 @@ impl Client {
                     let Some((id, sent)) = self.quic.send_oneshot(request) else {
                         break;
                     };
+                    self.has_unsent_requests |= sent < request.len();
                     self.requests.insert(
                         id,
                         Request {
@@ -191,11 +201,22 @@ impl Client {
                     self.last_progress = now;
                 }
             }
-            for (&id, r) in &mut self.requests {
-                if !r.stopped && r.sent < request.len() {
-                    r.sent += self.quic.write(id, &request[r.sent..]);
-                    if r.sent == request.len() {
-                        self.quic.finish(id);
+            // Like shb's http3::flush_unsent (MIT; see ORIGIN.md), avoid walking
+            // fully submitted requests. QUIC still owns transmission and recovery.
+            if self.has_unsent_requests {
+                self.has_unsent_requests = false;
+                for (&id, r) in &mut self.requests {
+                    #[cfg(test)]
+                    {
+                        self.request_write_visits += 1;
+                    }
+                    if !r.stopped && r.sent < request.len() {
+                        r.sent += self.quic.write(id, &request[r.sent..]);
+                        if r.sent == request.len() {
+                            self.quic.finish(id);
+                        } else {
+                            self.has_unsent_requests = true;
+                        }
                     }
                 }
             }
@@ -214,6 +235,7 @@ impl Client {
     }
     pub fn close(&mut self) {
         self.quic.close(proto::H3_NO_ERROR, b"benchmark complete");
+        self.has_unsent_requests = false;
     }
 }
 

@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 from aioquic.asyncio import QuicConnectionProtocol, serve
 from aioquic.h3.connection import H3Connection
-from aioquic.h3.events import HeadersReceived
+from aioquic.h3.events import DataReceived, HeadersReceived
 from aioquic.quic.configuration import QuicConfiguration
 from aioquic.quic.events import ProtocolNegotiated
 from cryptography import x509
@@ -21,6 +21,7 @@ class Server(QuicConnectionProtocol):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.http = None
+        self.request_checks = {}
 
     def quic_event_received(self, event):
         if isinstance(event, ProtocolNegotiated):
@@ -28,6 +29,18 @@ class Server(QuicConnectionProtocol):
         if self.http is None:
             return
         for event in self.http.handle_event(event):
+            if isinstance(event, HeadersReceived) and dict(event.headers).get(b':path') == b'/check-request':
+                values = [value for name, value in event.headers if name == b'x-write-check']
+                self.request_checks[event.stream_id] = values == [b'0123456789abcdef' * 64]
+            if isinstance(event, (HeadersReceived, DataReceived)) and event.stream_id in self.request_checks:
+                sid = event.stream_id
+                if isinstance(event, DataReceived) and event.data:
+                    self.request_checks[sid] = False
+                if event.stream_ended:
+                    status = b'200' if self.request_checks.pop(sid) else b'400'
+                    self.http.send_headers(sid, [(b':status', status), (b'content-length', b'13')])
+                    self.http.send_data(sid, b'x' * 13, end_stream=True)
+                continue
             if not isinstance(event, HeadersReceived):
                 continue
             sid = event.stream_id
@@ -74,7 +87,7 @@ async def main(args):
     with tempfile.TemporaryDirectory(prefix='xdp-http-h3-') as directory:
         cert, key = certificate(directory)
         config = QuicConfiguration(is_client=False, alpn_protocols=['h3'],
-                                   max_data=4 << 20, max_stream_data=1 << 20)
+                                   max_data=args.max_data, max_stream_data=args.max_stream_data)
         config.load_cert_chain(cert, key)
         server = await serve(args.host, args.port, configuration=config, create_protocol=Server)
         port = server._transport.get_extra_info('sockname')[1]
@@ -92,4 +105,6 @@ if __name__ == '__main__':
     parser.add_argument('--host', default='198.18.0.2')
     parser.add_argument('--port', type=int, default=8080)
     parser.add_argument('--ready-file')
+    parser.add_argument('--max-data', type=int, default=4 << 20)
+    parser.add_argument('--max-stream-data', type=int, default=1 << 20)
     asyncio.run(main(parser.parse_args()))
