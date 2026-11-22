@@ -214,6 +214,64 @@ fn expiration_handles_gaps_equal_starts_and_exact_deadlines() {
 }
 
 #[test]
+fn expiration_matches_full_scan_for_512_live_requests() {
+    for goaway in [None, Some(0), Some(1024), Some(2048)] {
+        let mut c = polling_client();
+        let start = Instant::now();
+        let timeout = Duration::from_millis(10);
+        let mut expected = BTreeMap::new();
+        for index in 0..512 {
+            let id = 4 * index;
+            let sent = start + Duration::from_micros(index / 8);
+            c.requests.insert(id, pending_request(sent));
+            expected.insert(id, sent);
+        }
+        assert_eq!(c.active(), 512);
+        // Model gaps left by out-of-order responses, keeping the oldest live.
+        for index in (3..512).step_by(7) {
+            c.requests.remove(&(4 * index));
+            expected.remove(&(4 * index));
+        }
+        c.goaway = goaway;
+        let mut stats = Stats::default();
+        let mut hist = Histogram::new(3).unwrap();
+        let mut rejected = 0;
+        let mut expired = 0;
+        for micros in [9999, 10000, 10001, 10031, 10063, 10064, 10064] {
+            let now = start + Duration::from_micros(micros);
+            // Deliberately scan every entry: this oracle does not depend on
+            // the candidate's oldest-entry shortcut or on map iteration order.
+            expected.retain(|&id, sent| {
+                if goaway.is_some_and(|last| id >= last) {
+                    rejected += 1;
+                    false
+                } else if now.duration_since(*sent) >= timeout {
+                    expired += 1;
+                    false
+                } else {
+                    true
+                }
+            });
+            let alive = c
+                .poll(now, false, &[], 512, timeout, &mut stats, &mut hist)
+                .unwrap();
+            assert_eq!(
+                c.requests.keys().copied().collect::<Vec<_>>(),
+                expected.keys().copied().collect::<Vec<_>>(),
+                "GOAWAY {goaway:?}, time {micros}"
+            );
+            assert_eq!(alive, goaway.is_none() || !expected.is_empty());
+            assert_eq!(
+                (stats.errors, stats.timeouts),
+                (rejected + expired, expired)
+            );
+            assert_eq!((stats.completed, hist.len()), (0, 0));
+        }
+        assert!(expected.is_empty());
+    }
+}
+
+#[test]
 fn goaway_rejections_are_removed_before_expiration() {
     let mut c = polling_client();
     let start = Instant::now();
