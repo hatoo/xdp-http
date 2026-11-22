@@ -5,11 +5,31 @@ import socketserver
 import h2.config
 import h2.connection
 import h2.events
+import hpack
+
+
+CONTINUATION_VALUE = '0123456789abcdef' * 1600
+CONTINUATION_BYTES = CONTINUATION_VALUE.encode('ascii')
+# Python HPACK encodes this long value using repeated big-integer shifts. Cache
+# that one immutable result before accepting clients, so simultaneous requests
+# exercise fragmented headers rather than waiting behind repeated fixture work.
+CONTINUATION_HUFFMAN = hpack.Encoder().huffman_coder.encode(CONTINUATION_BYTES)
+
+
+class FixtureHuffman:
+    def __init__(self, encoder):
+        self.encoder = encoder
+
+    def encode(self, value):
+        if value == CONTINUATION_BYTES:
+            return CONTINUATION_HUFFMAN
+        return self.encoder.encode(value)
 
 
 class Handler(socketserver.BaseRequestHandler):
     def handle(self):
         conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=False, header_encoding='utf-8'))
+        conn.encoder.huffman_coder = FixtureHuffman(conn.encoder.huffman_coder)
         conn.initiate_connection()
         pending = {}
         try:
@@ -30,7 +50,7 @@ class Handler(socketserver.BaseRequestHandler):
                         headers = [(':status', '200'), ('content-length', str(size)), ('content-type', 'text/plain')]
                         if path == '/continuation':
                             # Force a CONTINUATION even after Huffman compression.
-                            headers += [('x-fixture', '0123456789abcdef' * 1600)]
+                            headers += [('x-fixture', CONTINUATION_VALUE)]
                         conn.send_headers(sid, headers)
                         if path == '/truncated':
                             # hyper-h2 permits a local application to emit a short
