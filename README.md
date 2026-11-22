@@ -324,3 +324,26 @@ See [VALIDATION.md](VALIDATION.md) for details.
 References: [Linux AF_XDP documentation](https://docs.kernel.org/networking/af_xdp.html),
 [xsk-rs](https://docs.rs/xsk-rs/0.8.0/xsk_rs/), and
 [smoltcp Device](https://docs.rs/smoltcp/0.12.0/smoltcp/phy/trait.Device.html).
+
+## Comparing HTTP/2 and HTTP/3 with shb
+
+The comparison runner supports `--protocol h1|h2|h3` (default `h1`). H2 and H3
+currently require `--server hfast`. `--parallel` sets streams per connection
+for both clients; `--shb-batch-linger` optionally overrides shb's batching delay.
+
+```sh
+sudo -n /usr/local/sbin/xdp-http-dev compare --server hfast --protocol h2 \
+  --parallel 32 --shb-batch-linger 1 --connection-counts 16,64
+sudo -n /usr/local/sbin/xdp-http-dev compare --server hfast --protocol h3 \
+  --parallel 32 --shb-batch-linger 1 --connection-counts 16,64
+```
+
+H2 uses cleartext prior knowledge; H3 uses QUIC with hfast's self-signed
+certificate. Both clients skip chain/name verification in this benchmark.
+The runner starts only the relevant hfast listener, pins its workers after
+initialization, and records all server-thread affinities and CPU times. Each
+trial uses fresh network namespaces and the same offload settings for both
+clients. Failed trials are never counted as successful performance samples.
+
+See [H2/H3 comparison results](benchmarks/H2_H3_RESULTS.md) for the measured
+one-, two-, eight- and sixteen-worker results and their limitations.

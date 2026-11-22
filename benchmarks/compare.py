@@ -44,6 +44,30 @@ def parse_result(tool, output, threads=None):
             'dispatch_drops': int(v.get('dispatch_drops', 0))}
 
 
+def client_command(args, client_cpus):
+    if args.tool == 'shb':
+        cmd = [args.shb, '-t', str(args.threads), '-c', str(args.connections), '-z', f'{args.duration}s',
+               '--timeout', '5s', '-j']
+        if args.protocol == 'h1':
+            cmd += ['-H', 'Host: bench.test', '-H', 'User-Agent: xdp-http/0.1', '-H', 'Accept: */*']
+        else:
+            cmd += ['--http2' if args.protocol == 'h2' else '--http3', '-p', str(args.parallel)]
+        if args.shb_batch_linger is not None:
+            cmd += ['--batch-linger', str(args.shb_batch_linger)]
+        cmd += [('https' if args.protocol == 'h3' else 'http') + '://198.18.0.2:8080/']
+    else:
+        cmd = [args.xdp, '--interface', 'bench-client', '--source', '198.18.0.1/24',
+               '--target', '198.18.0.2', '--port', '8080', '--connections', str(args.connections),
+               '--duration', str(args.duration), '--timeout', '5', '--threads', str(args.threads), '--cpus', client_cpus]
+        if args.protocol == 'h1':
+            cmd += ['--host', 'bench.test']
+        else:
+            cmd += ['--http2' if args.protocol == 'h2' else '--http3', '--parallel', str(args.parallel)]
+            if args.protocol == 'h3':
+                cmd += ['--insecure', '--server-name', '198.18.0.2']
+    return cmd
+
+
 def trial(args):
     if not args.parent_netns or os.readlink('/proc/self/ns/net') == args.parent_netns:
         raise RuntimeError('trial must run in a fresh network namespace')
@@ -110,13 +134,17 @@ http {{
 ''')
         server_log = open(out / 'server.log', 'w')
         if args.server == 'hfast':
-            server_command = ns + [args.hfast, '--tcp', '8080', '--quic', '0', '--threads', str(len(cpus))]
+            server_command = ns + [args.hfast, '--tcp', '0' if args.protocol == 'h3' else '8080',
+                                   '--quic', '8080' if args.protocol == 'h3' else '0',
+                                   '--threads', str(len(cpus)), '--max-streams', str(args.parallel)]
         else:
             server_command = ns + ['taskset', '-c', args.server_cpus,
                                   args.nginx, '-e', 'stderr', '-p', str(out) + '/', '-c', str(config)]
         (out / 'server-command.json').write_text(json.dumps(server_command, indent=2))
         server = subprocess.Popen(server_command, stdout=server_log, stderr=server_log)
         probe = "import socket; socket.create_connection(('198.18.0.2',8080),.1).close()"
+        if args.protocol == 'h3':
+            probe = "from pathlib import Path; assert any(line.split()[1].endswith(':1F90') for line in Path('/proc/net/udp').read_text().splitlines()[1:])"
         for _ in range(100):
             if server.poll() is not None:
                 raise RuntimeError(f'{args.server} failed: see {out}/server.log')
@@ -127,19 +155,10 @@ http {{
         else:
             raise RuntimeError('server readiness timeout')
         if args.server == 'hfast':
-            placement = pin_hfast_workers(server.pid, [int(cpu) for cpu in cpus])
+            placement = pin_hfast_workers(server.pid, [int(cpu) for cpu in cpus], args.protocol)
             (out / 'server-affinity.json').write_text(json.dumps(placement, indent=2))
         client_cpus = ','.join(args.client_cpus.split(',')[:args.threads])
-        if args.tool == 'shb':
-            command = [args.shb, '-t', str(args.threads), '-c', str(args.connections), '-z', f'{args.duration}s',
-                       '--timeout', '5s', '-j', '-H', 'Host: bench.test',
-                       '-H', 'User-Agent: xdp-http/0.1', '-H', 'Accept: */*',
-                       'http://198.18.0.2:8080/']
-        else:
-            command = [args.xdp, '--interface', 'bench-client', '--source', '198.18.0.1/24',
-                       '--target', '198.18.0.2', '--port', '8080', '--host', 'bench.test',
-                       '--connections', str(args.connections), '--duration', str(args.duration),
-                       '--timeout', '5', '--threads', str(args.threads), '--cpus', client_cpus]
+        command = client_command(args, client_cpus)
         command = ['taskset', '-c', client_cpus] + command
         (out / 'command.json').write_text(json.dumps(command, indent=2))
         server_before = process_cpu_seconds(server.pid) if args.server == 'hfast' else None
@@ -155,12 +174,12 @@ http {{
         if args.server == 'hfast':
             values['server_cpu_seconds'] = process_cpu_seconds(server.pid) - server_before
             thread_after = thread_cpu_seconds(server.pid, placement)
-            values['server_worker_cpu_seconds'] = {str(placement[tid][0]): round(thread_after[tid] - before, 4)
-                                                   for tid, before in threads_before.items()}
+            values['server_thread_cpu_seconds'] = {tid: round(thread_after[tid] - before, 4) for tid, before in threads_before.items()}
             actual = {tid: sorted(os.sched_getaffinity(int(tid))) for tid in placement}
             if actual != placement:
                 raise RuntimeError(f'hfast changed affinity during measurement: {actual}')
         values.update(tool=args.tool, threads=args.threads, connections=args.connections,
+                      protocol=args.protocol, parallel=args.parallel,
                       client_cpu_seconds=(after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime))
         (out / 'result.json').write_text(json.dumps(values, indent=2))
         print(json.dumps(values), flush=True)
@@ -192,14 +211,16 @@ def thread_cpu_seconds(pid, placement):
     return values
 
 
-def pin_hfast_workers(pid, cpus):
+def pin_hfast_workers(pid, cpus, protocol="h1"):
     # hfast unconditionally pins worker i to CPU i, overriding its parent's mask.
     # Wait for all TCP workers to finish that initialization before remapping.
     for _ in range(200):
         tasks = sorted(Path(f'/proc/{pid}/task').iterdir())
         masks = {task.name: sorted(os.sched_getaffinity(int(task.name))) for task in tasks}
-        if len(masks) == len(cpus) and sorted(masks.values()) == [[i] for i in range(len(cpus))]:
-            placement = {tid: [cpus[mask[0]]] for tid, mask in masks.items()}
+        workers = {tid: mask for tid, mask in masks.items() if len(mask) == 1 and mask[0] < len(cpus)}
+        expected_tasks = len(cpus) + (2 if protocol == 'h3' else 0)
+        if len(masks) == expected_tasks and sorted(workers.values()) == [[i] for i in range(len(cpus))]:
+            placement = {tid: [cpus[mask[0]]] if tid in workers else cpus for tid, mask in masks.items()}
             for tid, mask in placement.items():
                 os.sched_setaffinity(int(tid), mask)
             if any(sorted(os.sched_getaffinity(int(tid))) != mask for tid, mask in placement.items()):
@@ -218,7 +239,9 @@ def git_record(directory):
 
 def summarize(args, results):
     body = '13-byte' if args.server == 'hfast' else '5-byte'
-    lines = ['# shb vs xdp-http', '', f'HTTP/1.1 keep-alive, {body} body, {args.server} over veth.',
+    protocol = getattr(args, 'protocol', 'h1')
+    label = {'h1': 'HTTP/1.1 keep-alive', 'h2': 'HTTP/2 cleartext', 'h3': 'HTTP/3 QUIC v1 + TLS 1.3'}[protocol]
+    lines = ['# shb vs xdp-http', '', f'{label}, {body} body, {args.server} over veth.',
              f'{args.duration}s × {args.repeats} trials per configuration; median RPS.', '',
              '| Workers | Connections | shb RPS | xdp-http RPS | xdp-http / shb |',
              '| ---: | ---: | ---: | ---: | ---: |']
@@ -238,8 +261,17 @@ def summarize(args, results):
               'Both use the same veth queue count, with offloads disabled. Fresh namespaces are created per trial.',
               'Warmups use separate processes/namespaces. RPS includes startup and final response drain as reported by each tool.',
               'Client CPU seconds exclude server work and some softirq work. Server CPU seconds are also recorded for hfast.',
-              'hfast retains its CPU-modulo reuseport steering, so server-worker utilization may be uneven.',
+              ('hfast UDP uses address-hash reuseport; server-worker utilization may be uneven.' if protocol == 'h3' else 'hfast retains its CPU-modulo reuseport steering, so server-worker utilization may be uneven.'),
               'This is a WSL/veth comparison, not a physical-NIC benchmark.']
+    if protocol != 'h1':
+        lines += [f"Concurrent streams per connection: {args.parallel}; same GET authority/path and no extra headers.",
+                  f"shb --batch-linger: {args.shb_batch_linger if args.shb_batch_linger is not None else 'default'} microseconds.",
+                  'Latency definitions differ; CPU placement and server load distribution may also affect results.']
+    if protocol == 'h3':
+        lines += ['Certificate chain/name verification is disabled on both clients for the self-signed server.',
+                  'shb skips handshake signature verification too; xdp-http still verifies signatures.',
+                  'hfast UDP uses address-hash reuseport, not TCP CPU-modulo steering.',
+                  'Client QUIC implementations share shb ancestry; this also compares their different I/O and scheduling paths.']
     return '\n'.join(lines) + '\n'
 
 
@@ -278,7 +310,9 @@ def benchmark(args):
                                    '--duration', str(1 if repeat == 0 else args.duration), '--server', args.server,
                                    '--output', str(trial_out), '--shb', args.shb, '--xdp', args.xdp,
                                    '--nginx', args.nginx, '--hfast', args.hfast, '--client-cpus', args.client_cpus,
-                                   '--server-cpus', args.server_cpus]
+                                   '--server-cpus', args.server_cpus, '--protocol', args.protocol, '--parallel', str(args.parallel)]
+                        if args.shb_batch_linger is not None:
+                            command += ['--shb-batch-linger', str(args.shb_batch_linger)]
                         try:
                             run(command, timeout=(1 if repeat == 0 else args.duration) + 40)
                         except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
@@ -315,6 +349,9 @@ if __name__ == '__main__':
     parser.add_argument('--repeats', type=int, default=3)
     parser.add_argument('--continue-on-error', action='store_true', help='Record rejected trials and continue; never rank incomplete configurations')
     parser.add_argument('--server', choices=['nginx', 'hfast'], default='nginx')
+    parser.add_argument('--protocol', choices=['h1', 'h2', 'h3'], default='h1')
+    parser.add_argument('--parallel', type=int, default=32)
+    parser.add_argument('--shb-batch-linger', type=int, help='Override shb completion batching delay in microseconds')
     parser.add_argument('--threads', type=int, default=1, help=argparse.SUPPRESS)
     parser.add_argument('--thread-counts', type=lambda v: [int(n) for n in v.split(',')])
     parser.add_argument('--connection-counts', type=lambda v: [int(n) for n in v.split(',')], default=[1,16,64,256])
@@ -327,6 +364,10 @@ if __name__ == '__main__':
     parser.add_argument('--nginx', default='/usr/sbin/nginx')
     parser.add_argument('--output', default=str(ROOT / 'benchmark-results' / time.strftime('%Y%m%d-%H%M%S')))
     args = parser.parse_args()
+    if args.protocol != 'h1' and args.server != 'hfast':
+        parser.error('H2/H3 comparisons currently require --server hfast')
+    if not 1 <= args.parallel <= 4096 or (args.shb_batch_linger is not None and not 1 <= args.shb_batch_linger <= 1000000):
+        parser.error('invalid parallel or batch-linger value')
     args.thread_counts = args.thread_counts or ([1,2] if args.server == 'hfast' else [1])
     args.client_cpus = args.client_cpus or (str(args.client_cpu) if args.client_cpu is not None else ('8,10' if args.server == 'hfast' else '2'))
     args.server_cpus = args.server_cpus or ('0,2,4,6' if args.server == 'hfast' else '4,6')

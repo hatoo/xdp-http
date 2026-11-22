@@ -1,7 +1,7 @@
 import json
 from types import SimpleNamespace
 import unittest
-from compare import parse_result, summarize
+from compare import parse_result, summarize, client_command
 
 
 class ResultTests(unittest.TestCase):
@@ -38,6 +38,35 @@ class ResultTests(unittest.TestCase):
         self.assertIn('| 1 | 64 | 20 | 40 | 2.00× |', report)
         self.assertIn('| 2 | 64 | 40 | 80 | 2.00× |', report)
         self.assertIn('13-byte body, hfast', report)
+
+
+class ProtocolCommandTests(unittest.TestCase):
+    def test_equal_multiplexing_and_h3_tls_flags(self):
+        for protocol in ['h2', 'h3']:
+            args = SimpleNamespace(protocol=protocol, parallel=32, shb_batch_linger=1,
+                                   tool='shb', shb='shb', xdp='xdp', threads=2,
+                                   connections=16, duration=5)
+            shb = client_command(args, '8,10')
+            args.tool = 'xdp'
+            xdp = client_command(args, '8,10')
+            flag = '--http2' if protocol == 'h2' else '--http3'
+            self.assertIn(flag, shb)
+            self.assertIn(flag, xdp)
+            self.assertEqual(shb[shb.index('-p') + 1], '32')
+            self.assertEqual(xdp[xdp.index('--parallel') + 1], '32')
+            self.assertNotIn('-H', shb)
+            self.assertNotIn('--host', xdp)
+            self.assertEqual('--insecure' in xdp, protocol == 'h3')
+            self.assertTrue(shb[-1].startswith('https://' if protocol == 'h3' else 'http://'))
+
+    def test_h3_report_names_protocol_and_tuning(self):
+        args = SimpleNamespace(server='hfast', protocol='h3', parallel=32, shb_batch_linger=1,
+                               duration=5, repeats=1, client_cpus='8', server_cpus='0')
+        rows = [dict(threads=1, connections=16, tool=t, rps=r) for t,r in [('shb',10),('xdp',20)]]
+        report = summarize(args, rows)
+        self.assertIn('HTTP/3 QUIC v1 + TLS 1.3', report)
+        self.assertIn('streams per connection: 32', report)
+        self.assertIn('batch-linger: 1', report)
 
 
 if __name__ == '__main__':
