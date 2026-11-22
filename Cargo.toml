@@ -1,0 +1,19 @@
+[package]
+name = "xdp-http"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3"
+hdrhistogram = "7"
+httparse = "1"
+libc = "0.2"
+smoltcp = { version = "0.12", default-features = false, features = ["std", "medium-ethernet", "proto-ipv4", "socket-tcp"] }
+xsk-rs = "0.8"
+libxdp-sys = { version = "0.2.4", features = ["use_cc_build", "use_precompiled_bpf"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
