@@ -276,6 +276,19 @@ sudo env XDP_HTTP_H3=1 \
   unshare --net bash scripts/smoke.sh
 ```
 
+The independent H3 fixture drains at most 16 ready UDP datagrams per callback,
+then flushes each affected aioquic connection once. This reduces fixture CPU
+work during large-response tests while retaining the original QUIC engine,
+response sizes and test deadlines. Timers still transmit immediately outside a
+receive batch. For a direct fixture invocation, `--receive-mode asyncio` selects
+the original receive path; the default is `--receive-mode batched`. The batching
+contracts, including real IPv4/IPv6 sockets, run without root:
+
+```sh
+"$HOME/.local/share/xdp-http/h2-venv/bin/python" -m unittest discover \
+  -s tests -p 'test_h3_batch_server.py' -v
+```
+
 ## Features and measurement semantics
 
 - IPv4 GET over HTTP/1.1, cleartext HTTP/2, or HTTP/3 with TLS 1.3. DNS, IPv6, VLANs, and HTTP/1.1 pipelining are not supported.

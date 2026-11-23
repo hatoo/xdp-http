@@ -5,7 +5,9 @@ import asyncio
 import datetime
 import ipaddress
 import tempfile
+from functools import partial
 from pathlib import Path
+from h3_batch import TransmitBatch, serve_batched
 from aioquic.asyncio import QuicConnectionProtocol, serve
 from aioquic.h3.connection import H3Connection
 from aioquic.h3.events import HeadersReceived
@@ -18,9 +20,14 @@ from cryptography.x509.oid import NameOID
 
 
 class Server(QuicConnectionProtocol):
-    def __init__(self, *args, **kwargs):
+    def __init__(self, *args, transmit_batch=None, **kwargs):
         super().__init__(*args, **kwargs)
+        self.transmit_batch = transmit_batch
         self.http = None
+
+    def transmit(self):
+        if self.transmit_batch is None or not self.transmit_batch.defer(self):
+            super().transmit()
 
     def quic_event_received(self, event):
         if isinstance(event, ProtocolNegotiated):
@@ -76,7 +83,12 @@ async def main(args):
         config = QuicConfiguration(is_client=False, alpn_protocols=['h3'],
                                    max_data=4 << 20, max_stream_data=1 << 20)
         config.load_cert_chain(cert, key)
-        server = await serve(args.host, args.port, configuration=config, create_protocol=Server)
+        if args.receive_mode == 'batched':
+            batch = TransmitBatch()
+            server = await serve_batched(args.host, args.port, configuration=config,
+                create_protocol=partial(Server, transmit_batch=batch), batch=batch)
+        else:
+            server = await serve(args.host, args.port, configuration=config, create_protocol=Server)
         port = server._transport.get_extra_info('sockname')[1]
         print(port, flush=True)
         if args.ready_file:
@@ -92,4 +104,6 @@ if __name__ == '__main__':
     parser.add_argument('--host', default='198.18.0.2')
     parser.add_argument('--port', type=int, default=8080)
     parser.add_argument('--ready-file')
+    parser.add_argument('--receive-mode', choices=('asyncio', 'batched'), default='batched',
+                        help='original asyncio receive path or bounded 16-datagram batches')
     asyncio.run(main(parser.parse_args()))
