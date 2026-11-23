@@ -1,0 +1,86 @@
+name: RX buffer recycling validation
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  rx-recycling:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out the qualified independent fixtures
+        uses: actions/checkout@v4
+        with:
+          ref: 10886150dd116a2be778d5b9e6b235821ac3e404
+          path: .ci-fixtures
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build and network dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libclang-dev libelf-dev zlib1g-dev iproute2 ethtool python3-venv
+          python -m venv .venv
+          .venv/bin/python -m pip install -r scripts/h2-requirements.txt -r scripts/h3-requirements.txt
+          mkdir -p ci-results
+      - name: Rust correctness and independent protocols
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+          cargo test --locked --release
+          cargo test --locked --release device::tests:: -- --nocapture 2>&1 | tee ci-results/allocation-tests.log
+          .venv/bin/python -m unittest discover -s .ci-fixtures/tests -p 'test_h*_server.py' -v
+          XDP_HTTP_H2_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release hyper_h2_interoperability -- --ignored --nocapture
+          XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release aioquic_interoperability -- --ignored --nocapture
+      - name: Real RX ownership, allocation and TX completion regressions
+        run: |
+          cargo test --locked --release --no-run --message-format=json > ci-results/test-build.jsonl
+          test_binary=$(python -c 'import json; print(next(x["executable"] for x in map(json.loads, open("ci-results/test-build.jsonl")) if x.get("reason") == "compiler-artifact" and x.get("executable") and x["profile"]["test"]))')
+          sha256sum "$test_binary" | tee ci-results/test-sha256.txt
+          sudo env RX_TEST_BINARY="$test_binary" unshare --net bash -euo pipefail -c '
+            ulimit -l unlimited
+            ip link set lo up
+            ip link add rx-test type veth peer name rx-peer
+            ip link set rx-test up
+            ip link set rx-peer up
+            XDP_HTTP_TEST_INTERFACE=rx-test XDP_HTTP_TEST_PEER=rx-peer "$RX_TEST_BINARY" device::tests:: --ignored --nocapture --test-threads=1
+          ' 2>&1 | tee ci-results/umem-tests.log
+          sha256sum --check ci-results/test-sha256.txt
+      - name: Build and identify the candidate and fixture source
+        run: |
+          cargo build --locked --release
+          git rev-parse HEAD | tee ci-results/revision.txt
+          git -C .ci-fixtures rev-parse HEAD | tee ci-results/fixture-revision.txt
+          rustc -Vv | tee ci-results/rustc.txt
+          uname -a | tee ci-results/kernel.txt
+          sha256sum target/release/xdp-http | tee ci-results/sha256.txt
+          git ls-files 'src/*' Cargo.toml Cargo.lock | xargs sha256sum > ci-results/runtime-sources.txt
+      - name: All H1 H2 H3 AF_XDP cases at one and two workers
+        run: |
+          sudo env XDP_HTTP_BIN="$PWD/target/release/xdp-http" \
+            XDP_HTTP_H2_PYTHON="$PWD/.venv/bin/python" XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" \
+            unshare --net bash .ci-fixtures/scripts/smoke.sh 2>&1 | tee ci-results/af-xdp-smoke.log
+          sha256sum --check ci-results/sha256.txt
+      - name: H3 AF_XDP with initially blocked request writes
+        run: |
+          sudo env XDP_HTTP_BIN="$PWD/target/release/xdp-http" XDP_HTTP_H3=1 \
+            XDP_HTTP_H3_MAX_DATA=32 XDP_HTTP_H3_MAX_STREAM_DATA=32 \
+            XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" \
+            unshare --net bash .ci-fixtures/scripts/smoke.sh 2>&1 | tee ci-results/small-window-smoke.log
+          sha256sum --check ci-results/sha256.txt
+      - name: Preserve identity and native evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rx-recycling-${{ github.sha }}
+          path: ci-results/
+          if-no-files-found: warn
