@@ -354,9 +354,14 @@ fn real_umem_copy_outlives_refill_and_preserves_headroom() {
         let expected = vec![len as u8; len];
         // SAFETY: all frames are owned here and never submitted to a ring.
         let (mut head, mut data) = unsafe { umem.frame_mut(&mut frames[1]) };
-        head.cursor().write_all(&[0x5a; 64]).unwrap();
-        data.cursor().write_all(&expected).unwrap();
-        data.cursor().set_pos(len);
+        // Cursors resume at the descriptor's existing length. Model a newly
+        // received descriptor by resetting each cursor before replacing bytes.
+        let mut cursor = head.cursor();
+        cursor.set_pos(0);
+        cursor.write_all(&[0x5a; 64]).unwrap();
+        let mut cursor = data.cursor();
+        cursor.set_pos(0);
+        cursor.write_all(&expected).unwrap();
         let packet = pool.copy_packet(data.contents());
         assert_ne!(packet.as_ptr(), data.contents().as_ptr());
         // Simulate immediate kernel reuse after refill; the owned packet survives.
