@@ -56,17 +56,20 @@ jobs:
         run: |
           # These diagnostics retain every failure. The complete original smoke
           # matrix below remains the correctness gate, with unchanged limits.
-          for variant in baseline candidate; do
-            binary="$PWD/target/release/xdp-http"
-            if [[ $variant == baseline ]]; then binary="$PWD/../c424-main/target/release/xdp-http"; fi
-            set +e
-            sudo env XDP_HTTP_BIN="$binary" XDP_HTTP_H3=1 XDP_HTTP_THREADS=1 \
-              XDP_HTTP_H3_PYTHON="$PWD/scripts/measure_fixture.py" \
-              XDP_HTTP_REAL_PYTHON="$PWD/.venv/bin/python" \
-              unshare --net bash scripts/smoke.sh --case /large 2>&1 | tee "ci-results/large-$variant.log"
-            status=${PIPESTATUS[0]}
-            set -e
-            echo "$status" > "ci-results/large-$variant.status"
+          for mode in asyncio batched; do
+            for variant in baseline candidate; do
+              binary="$PWD/target/release/xdp-http"
+              if [[ $variant == baseline ]]; then binary="$PWD/../c424-main/target/release/xdp-http"; fi
+              set +e
+              sudo env XDP_HTTP_BIN="$binary" XDP_HTTP_H3=1 XDP_HTTP_THREADS=1 \
+                XDP_HTTP_H3_RECEIVE_MODE="$mode" \
+                XDP_HTTP_H3_PYTHON="$PWD/scripts/measure_fixture.py" \
+                XDP_HTTP_REAL_PYTHON="$PWD/.venv/bin/python" \
+                unshare --net bash scripts/smoke.sh --case /large 2>&1 | tee "ci-results/large-$mode-$variant.log"
+              status=${PIPESTATUS[0]}
+              set -e
+              echo "$status" > "ci-results/large-$mode-$variant.status"
+            done
           done
           sha256sum --check ci-results/sha256.txt
           sha256sum --check ci-results/baseline-sha256.txt

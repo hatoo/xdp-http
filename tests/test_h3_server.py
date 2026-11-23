@@ -1,5 +1,6 @@
 """The independent partial-write oracle requires exact bytes and FIN."""
 import importlib.util
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -8,6 +9,7 @@ from aioquic.h3.events import DataReceived, HeadersReceived
 
 spec = importlib.util.spec_from_file_location('h3_server', Path(__file__).resolve().parents[1] / 'scripts/h3_server.py')
 fixture = importlib.util.module_from_spec(spec)
+sys.path.insert(0, str(Path(spec.origin).parent))
 spec.loader.exec_module(fixture)
 
 

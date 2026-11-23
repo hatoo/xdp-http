@@ -83,7 +83,8 @@ if [[ ${XDP_HTTP_H3:-0} == 1 ]]; then
     if [[ $connections == 4 ]]; then timeout=5; fi
     "$fixture_python" scripts/h3_server.py --ready-file "$ready_file" \
         --max-data "${XDP_HTTP_H3_MAX_DATA:-4194304}" \
-        --max-stream-data "${XDP_HTTP_H3_MAX_STREAM_DATA:-1048576}" &
+        --max-stream-data "${XDP_HTTP_H3_MAX_STREAM_DATA:-1048576}" \
+        --receive-mode "${XDP_HTTP_H3_RECEIVE_MODE:-batched}" &
 elif [[ ${XDP_HTTP_H2:-0} == 1 ]]; then
     protocol_args=(--http2 --parallel 4)
     "$fixture_python" scripts/h2_server.py &
