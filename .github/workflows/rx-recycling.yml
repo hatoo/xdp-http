@@ -4,6 +4,10 @@ on:
   push:
   pull_request:
 
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
 permissions:
   contents: read
 
@@ -46,14 +50,18 @@ jobs:
           cargo test --locked --release --no-run --message-format=json > ci-results/test-build.jsonl
           test_binary=$(python -c 'import json; print(next(x["executable"] for x in map(json.loads, open("ci-results/test-build.jsonl")) if x.get("reason") == "compiler-artifact" and x.get("executable") and x["profile"]["test"]))')
           sha256sum "$test_binary" | tee ci-results/test-sha256.txt
-          sudo env RX_TEST_BINARY="$test_binary" unshare --net bash -euo pipefail -c '
-            ulimit -l unlimited
-            ip link set lo up
-            ip link add rx-test type veth peer name rx-peer
-            ip link set rx-test up
-            ip link set rx-peer up
-            XDP_HTTP_TEST_INTERFACE=rx-test XDP_HTTP_TEST_PEER=rx-peer "$RX_TEST_BINARY" device::tests:: --ignored --nocapture --test-threads=1
-          ' 2>&1 | tee ci-results/umem-tests.log
+          # A separate namespace for each socket test prevents AF_XDP/XDP
+          # attachment lifetime from leaking across tests on the same interface.
+          for test in real_umem_copy_outlives_refill_and_preserves_headroom real_rx_ring_recycles_owned_copies_after_immediate_refill split_tx_borrows_preserve_exhaustion_and_completion_recycling; do
+            sudo env RX_TEST_BINARY="$test_binary" RX_TEST_NAME="device::tests::$test" unshare --net bash -euo pipefail -c '
+              ulimit -l unlimited
+              ip link set lo up
+              ip link add rx-test type veth peer name rx-peer
+              ip link set rx-test up
+              ip link set rx-peer up
+              XDP_HTTP_TEST_INTERFACE=rx-test XDP_HTTP_TEST_PEER=rx-peer "$RX_TEST_BINARY" "$RX_TEST_NAME" --ignored --exact --nocapture --test-threads=1
+            ' 2>&1 | tee -a ci-results/umem-tests.log
+          done
           sha256sum --check ci-results/test-sha256.txt
       - name: Build and identify the candidate and fixture source
         run: |
