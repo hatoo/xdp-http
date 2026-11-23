@@ -4,14 +4,16 @@ use smoltcp::{
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
     time::Instant,
 };
-use std::{collections::VecDeque, io::Write};
+use std::collections::VecDeque;
 use xsk_rs::{
     CompQueue, FillQueue, FrameDesc, RxQueue, Socket, TxQueue, Umem,
     config::{BindFlags, SocketConfig, UmemConfig, XdpFlags},
+    umem::frame::DataMut,
 };
 
 const BATCH: usize = 64;
 const FRAMES: usize = 4096;
+const MTU: usize = 1514;
 
 pub struct XdpDevice {
     tx: TxQueue,
@@ -135,16 +137,25 @@ impl RxToken for Rx {
     }
 }
 pub struct Tx<'a>(&'a mut XdpDevice);
+
+fn write_tx_frame<R>(mut data: DataMut<'_>, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    assert!(len <= MTU, "packet exceeds device MTU");
+    let mut cursor = data.cursor();
+    // set_pos clamps silently, so check before exposing the requested packet.
+    assert!(len <= cursor.buf_len(), "MTU fits UMEM frame");
+    cursor.set_pos(len);
+    let packet = data.contents_mut();
+    // Match the old zeroed stack buffer even when a writer leaves bytes unset.
+    packet.fill(0);
+    f(packet)
+}
+
 impl TxToken for Tx<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         let mut frame = self.0.free_tx.pop().expect("token reserves a free frame");
-        let mut packet = [0u8; 1514];
-        let result = f(&mut packet[..len]);
         // SAFETY: frame was exclusively removed from free_tx and is not submitted.
-        unsafe { self.0.umem.data_mut(&mut frame) }
-            .cursor()
-            .write_all(&packet[..len])
-            .expect("MTU fits UMEM frame");
+        // The mutable view ends before the descriptor enters pending_tx.
+        let result = write_tx_frame(unsafe { self.0.umem.data_mut(&mut frame) }, len, f);
         self.0.pending_tx.push_back(frame);
         result
     }
@@ -168,8 +179,11 @@ impl Device for XdpDevice {
     fn capabilities(&self) -> DeviceCapabilities {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
-        caps.max_transmission_unit = 1514;
+        caps.max_transmission_unit = MTU;
         caps.max_burst_size = Some(BATCH);
         caps
     }
 }
+
+#[cfg(test)]
+mod tests;
