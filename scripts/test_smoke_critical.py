@@ -30,6 +30,17 @@ class ClosureOracle(unittest.TestCase):
             with self.assertRaises(ValueError):
                 audit(self.path, status, text, self.reason, self.events(), 2)
 
+    def test_idle_replacement_may_close_normally_only_without_a_request(self):
+        idle = dict(path=None, error_code=0x100, reason='benchmark complete')
+        audit(self.path, 1, report(), self.reason, self.events() + [idle], 2)
+        for invalid in [dict(idle, path=self.path), dict(idle, error_code=0x104),
+                        dict(idle, reason='unexpected'), dict(idle, error_code=0x01)]:
+            with self.assertRaises(ValueError):
+                audit(self.path, 1, report(), self.reason, self.events() + [invalid], 2)
+        for missing in [[idle], self.events()[:1] + [idle]]:
+            with self.assertRaises(ValueError):
+                audit(self.path, 1, report(), self.reason, missing, 2)
+
     def test_unknown_closed_streams_require_complete_success(self):
         for kind in ('unknown', 'empty', 'partial'):
             path = f'/closure/{kind}/fin'

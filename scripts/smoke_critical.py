@@ -35,8 +35,14 @@ def audit(path, status, stdout, stderr, events, workers):
     if critical:
         if 'peer closed a critical HTTP/3 stream' not in stderr:
             raise ValueError('missing critical closure error')
-        if len(events) < workers or any(e['path'] != path or e['error_code'] != 0x104 for e in events):
-            raise ValueError(f'peer did not receive the expected 0x104 closes: {events}')
+        # A replacement connection can finish its handshake as duration expires,
+        # before any request is sent. Only that idle connection may close normally.
+        requested = [e for e in events if e['path'] is not None]
+        idle = [e for e in events if e['path'] is None]
+        if (len(requested) < workers
+                or any(e['path'] != path or e['error_code'] != 0x104 for e in requested)
+                or any(e['error_code'] != 0x100 or e.get('reason') != 'benchmark complete' for e in idle)):
+            raise ValueError('peer did not receive the expected critical/idle closes')
     elif counts['response_bytes'] < 13 * counts['completed']:
         raise ValueError('response body accounting too small')
     return dict(path=path, workers=workers, status=status, counts=counts,
