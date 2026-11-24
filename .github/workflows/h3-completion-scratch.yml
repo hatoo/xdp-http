@@ -1,4 +1,4 @@
-name: Latency accounting and AF_XDP
+name: H3 completion scratch and AF_XDP
 
 on:
   push:
@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 jobs:
-  latency-accounting:
+  completion-scratch:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -45,6 +45,8 @@ jobs:
           .venv/bin/python -m unittest discover -s .ci-fixtures/tests -p 'test_h*_server.py' -v 2>&1 | tee ci-results/fixture-tests.log
           XDP_HTTP_H2_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release hyper_h2_interoperability -- --ignored --nocapture 2>&1 | tee ci-results/interop-h2.log
           XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release aioquic_interoperability -- --ignored --nocapture 2>&1 | tee ci-results/interop-h3.log
+          XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release aioquic_completion_reuse_under_disruption -- --ignored --nocapture 2>&1 | tee ci-results/interop-h3-disruption.log
+          cargo test --locked --release http3::tests::completion:: -- --nocapture 2>&1 | tee ci-results/completion-tests.log
       - name: Build and identify the actual candidate
         run: |
           cargo build --locked --release
@@ -54,7 +56,7 @@ jobs:
           uname -a | tee ci-results/kernel.txt
           lscpu > ci-results/cpu.txt
           sha256sum target/release/xdp-http | tee ci-results/sha256.txt
-          git ls-files 'src/*' Cargo.toml Cargo.lock scripts/check_latency_samples.py scripts/test_latency_samples.py .github/workflows/latency-accounting.yml | xargs sha256sum > ci-results/sources.txt
+          git ls-files 'src/*' Cargo.toml Cargo.lock scripts/check_latency_samples.py scripts/test_latency_samples.py .github/workflows/h3-completion-scratch.yml | xargs sha256sum > ci-results/sources.txt
           git -C .ci-fixtures ls-files 'scripts/*' | sed 's|^|.ci-fixtures/|' | xargs sha256sum > ci-results/fixture-sources.txt
           .venv/bin/python - <<'PY'
           from pathlib import Path
@@ -83,6 +85,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: latency-accounting-${{ github.sha }}
+          name: h3-completion-scratch-${{ github.sha }}
           path: ci-results/
           if-no-files-found: warn
