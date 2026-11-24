@@ -1,4 +1,4 @@
-name: H3 critical stream closure and AF_XDP
+name: H3 critical stream closure sample audit
 
 on:
   push:
@@ -69,6 +69,8 @@ jobs:
           wrapper.write_text('#!' + sys.executable + '\n' + '''import hashlib, json, subprocess, sys, time
           from pathlib import Path
           root = Path(__file__).resolve().parent.parent
+          sys.path.insert(0, str(root / 'scripts'))
+          from check_latency_samples import check
           binary = root / 'target/release/xdp-http'
           before = hashlib.sha256(binary.read_bytes()).hexdigest()
           result = subprocess.run([str(binary), *sys.argv[1:]], capture_output=True, text=True)
@@ -78,6 +80,12 @@ jobs:
           print(result.stdout, end='')
           print(result.stderr, end='', file=sys.stderr)
           if hashlib.sha256(binary.read_bytes()).hexdigest() != before:
+              raise SystemExit(2)
+          try:
+              counts = check(result.stdout)
+              assert result.returncode in (0, 1) and counts['dispatch_drops'] == 0
+          except (ValueError, AssertionError) as error:
+              print('latency audit failed: ' + str(error), file=sys.stderr)
               raise SystemExit(2)
           raise SystemExit(result.returncode)
           ''')
@@ -101,6 +109,16 @@ jobs:
           sudo .venv/bin/python scripts/smoke_critical.py --binary "$PWD/target/release/xdp-http" \
             --output "$PWD/ci-results/critical" 2>&1 | tee ci-results/critical-smoke.log
           sha256sum --check ci-results/sha256.txt
+          .venv/bin/python - <<'PY'
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, 'scripts')
+          from check_latency_samples import check
+          reports = sorted(Path('ci-results/critical').glob('*/stdout'))
+          assert len(reports) == 24
+          rows = {str(path.parent.name): check(path.read_text()) for path in reports}
+          Path('ci-results/critical-sample-audit.json').write_text(json.dumps(rows, indent=2) + '\n')
+          PY
       - name: Preserve native evidence
         if: always()
         uses: actions/upload-artifact@v4
