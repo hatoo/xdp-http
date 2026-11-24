@@ -1,3 +1,4 @@
+mod completion;
 pub mod proto;
 pub mod qpack;
 
@@ -12,6 +13,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+const PEER_UNI_STREAMS: usize = 16;
 struct Request {
     start: Instant,
     sent: usize,
@@ -24,6 +26,7 @@ pub struct Client {
     uni: BTreeMap<u64, proto::UniReader>,
     init: Vec<(Option<u64>, Vec<u8>, usize)>,
     goaway: Option<u64>,
+    finished: Vec<(u64, Option<u64>)>,
     last_progress: Instant,
     pub pending: Vec<u8>,
 }
@@ -35,7 +38,7 @@ impl Client {
             LocalParamsInput {
                 initial_max_data: 4 << 20,
                 initial_max_stream_data: 1 << 20,
-                initial_max_streams_uni: 16,
+                initial_max_streams_uni: PEER_UNI_STREAMS as u64,
                 max_idle_timeout_ms: timeout.as_millis() as u64 * 3,
                 handshake_timeout_ms: timeout.as_millis() as u64,
             },
@@ -50,6 +53,7 @@ impl Client {
                 (None, vec![3], 0),
             ],
             goaway: None,
+            finished: Vec::new(),
             last_progress: Instant::now(),
             pending: Vec::with_capacity(1200),
         })
@@ -60,6 +64,7 @@ impl Client {
     pub fn fail(&mut self, stats: &mut Stats) {
         stats.errors += self.requests.len() as u64;
         self.requests.clear();
+        self.finished = Vec::new();
     }
     pub fn receive(&mut self, bytes: &mut [u8], now: Instant) -> Result<()> {
         self.quic.handle_datagram(now, bytes)
@@ -78,7 +83,7 @@ impl Client {
         if self.quic.poll_timeout().is_some_and(|t| t <= now) {
             self.quic.handle_timeout(now);
         }
-        let mut finished = Vec::new();
+        let mut finished = completion::Batch::new(&mut self.finished, parallel);
         while let Some(event) = self.quic.poll_event() {
             match event {
                 Event::Connected => {
@@ -129,7 +134,7 @@ impl Client {
                 self.quic.retire(id, proto::H3_REQUEST_CANCELLED);
             }
         }
-        for (id, reset) in finished {
+        for (id, reset) in finished.drain() {
             if let Some(r) = self.requests.remove(&id) {
                 if reset.is_none() && r.response.complete() {
                     stats.completed += 1;
@@ -144,6 +149,7 @@ impl Client {
                 bail!("peer closed a critical HTTP/3 stream");
             }
         }
+        drop(finished);
         let expired: Vec<_> = self
             .requests
             .iter()

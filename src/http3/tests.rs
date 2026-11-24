@@ -1,4 +1,6 @@
 use super::*;
+mod completion;
+mod disruption;
 #[test]
 #[ignore = "requires aioquic fixture Python"]
 fn aioquic_interoperability() {
