@@ -1,0 +1,131 @@
+name: H1 wire framing and AF_XDP
+
+on:
+  push:
+  pull_request:
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+permissions:
+  contents: read
+
+jobs:
+  h1-wire:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out qualified ordinary fixtures
+        uses: actions/checkout@v4
+        with:
+          ref: 10886150dd116a2be778d5b9e6b235821ac3e404
+          path: .ci-fixtures
+      - name: Check out separate sample-reporting overlay
+        uses: actions/checkout@v4
+        with:
+          ref: 971d1eff00b89301e0c9463b39a30abb84e464db
+          fetch-depth: 0
+          path: .ci-reporting
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libclang-dev libelf-dev zlib1g-dev iproute2 ethtool python3-venv
+          python -m venv .venv
+          .venv/bin/python -m pip install -r scripts/h2-requirements.txt -r scripts/h3-requirements.txt
+          mkdir -p ci-results
+      - name: Runtime correctness and independent peers
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked 2>&1 | tee ci-results/debug-tests.log
+          cargo test --locked --release 2>&1 | tee ci-results/release-tests.log
+          .venv/bin/python -m unittest discover -s scripts -p 'test_*.py' -v 2>&1 | tee ci-results/script-tests.log
+          .venv/bin/python -m unittest discover -s .ci-fixtures/tests -p 'test_h*_server.py' -v 2>&1 | tee ci-results/fixture-tests.log
+          XDP_HTTP_H2_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release hyper_h2_interoperability -- --ignored --nocapture 2>&1 | tee ci-results/interop-h2.log
+          XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release aioquic_interoperability -- --ignored --nocapture 2>&1 | tee ci-results/interop-h3.log
+          cargo build --locked --release
+          cp target/release/xdp-http ci-results/runtime
+          chmod a-w ci-results/runtime
+      - name: Prepare and test separate reporting build
+        run: |
+          mkdir -p .ci-audit
+          cp -a src Cargo.toml Cargo.lock .ci-audit/
+          git -C .ci-reporting diff a2ac43e7c015f5652cdc9b62a3069ca936495a5c HEAD -- src/main.rs src/report_tests.rs > ci-results/reporting.patch
+          git apply --directory=.ci-audit ci-results/reporting.patch
+          CARGO_TARGET_DIR="$PWD/target" cargo fmt --manifest-path .ci-audit/Cargo.toml --check
+          CARGO_TARGET_DIR="$PWD/target" cargo clippy --manifest-path .ci-audit/Cargo.toml --locked --all-targets -- -D warnings
+          CARGO_TARGET_DIR="$PWD/target" cargo test --manifest-path .ci-audit/Cargo.toml --locked 2>&1 | tee ci-results/audit-debug-tests.log
+          CARGO_TARGET_DIR="$PWD/target" cargo test --manifest-path .ci-audit/Cargo.toml --locked --release 2>&1 | tee ci-results/audit-release-tests.log
+          CARGO_TARGET_DIR="$PWD/target" cargo build --manifest-path .ci-audit/Cargo.toml --locked --release
+          cp target/release/xdp-http ci-results/audited
+          chmod a-w ci-results/audited
+          git rev-parse HEAD > ci-results/revision.txt
+          git -C .ci-fixtures rev-parse HEAD > ci-results/fixture-revision.txt
+          git -C .ci-reporting rev-parse HEAD > ci-results/reporting-revision.txt
+          git ls-files 'src/*' Cargo.toml Cargo.lock 'scripts/*' .github/workflows/h1-wire.yml | xargs sha256sum > ci-results/sources.txt
+          find .ci-audit/src -type f -print0 | sort -z | xargs -0 sha256sum > ci-results/audit-sources.txt
+          git -C .ci-fixtures ls-files 'scripts/*' | sed 's|^|.ci-fixtures/|' | xargs sha256sum > ci-results/fixture-sources.txt
+          sha256sum ci-results/runtime ci-results/audited > ci-results/binaries.txt
+          rustc -Vv > ci-results/rustc.txt
+          uname -a > ci-results/kernel.txt
+          lscpu > ci-results/cpu.txt
+      - name: Actual runtime and reporting H1 wire gates
+        run: |
+          sudo .venv/bin/python scripts/smoke_h1_wire.py --binary "$PWD/ci-results/runtime" --output "$PWD/ci-results/wire-runtime" 2>&1 | tee ci-results/wire-runtime.log
+          sudo .venv/bin/python scripts/smoke_h1_wire.py --binary "$PWD/ci-results/audited" --output "$PWD/ci-results/wire-audited" --require-samples 2>&1 | tee ci-results/wire-audited.log
+          sha256sum --check ci-results/binaries.txt
+      - name: Record full protocol regression invocations
+        run: |
+          .venv/bin/python - <<'PY'
+          from pathlib import Path
+          import sys
+          root = Path.cwd()
+          (root / 'ci-results/native-records').mkdir()
+          wrapper = root / 'ci-results/recorded-client'
+          wrapper.write_text('#!' + sys.executable + '\n' + '''import hashlib, json, subprocess, sys, time
+          from pathlib import Path
+          root = Path(__file__).resolve().parent.parent
+          sys.path.insert(0, str(root / '.ci-reporting/scripts'))
+          from check_latency_samples import check
+          binary = root / 'ci-results/audited'
+          digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+          result = subprocess.run([str(binary), *sys.argv[1:]], capture_output=True, text=True)
+          (root / 'ci-results/native-records' / (str(time.time_ns()) + '.json')).write_text(json.dumps(dict(
+              command=[str(binary), *sys.argv[1:]], sha256=digest, status=result.returncode,
+              stdout=result.stdout, stderr=result.stderr)))
+          print(result.stdout, end='')
+          print(result.stderr, end='', file=sys.stderr)
+          try:
+              counts = check(result.stdout)
+              assert result.returncode in (0, 1) and counts['dispatch_drops'] == 0
+              assert hashlib.sha256(binary.read_bytes()).hexdigest() == digest
+          except (ValueError, AssertionError) as error:
+              print('latency audit failed: ' + str(error), file=sys.stderr)
+              raise SystemExit(2)
+          raise SystemExit(result.returncode)
+          ''')
+          wrapper.chmod(0o755)
+          PY
+      - name: H1 H2 H3 native regressions and small H3 windows
+        run: |
+          sudo env XDP_HTTP_BIN="$PWD/ci-results/recorded-client" XDP_HTTP_H2_PYTHON="$PWD/.venv/bin/python" XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" unshare --net bash .ci-fixtures/scripts/smoke.sh 2>&1 | tee ci-results/af-xdp-smoke.log
+          sudo env XDP_HTTP_BIN="$PWD/ci-results/recorded-client" XDP_HTTP_H3=1 XDP_HTTP_H3_MAX_DATA=32 XDP_HTTP_H3_MAX_STREAM_DATA=32 XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" unshare --net bash .ci-fixtures/scripts/smoke.sh 2>&1 | tee ci-results/small-window-smoke.log
+          sha256sum --check ci-results/binaries.txt
+      - name: Preserve native evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: h1-wire-${{ github.sha }}
+          path: |
+            ci-results/
+            !ci-results/runtime
+            !ci-results/audited
+          if-no-files-found: warn
