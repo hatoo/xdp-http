@@ -46,16 +46,34 @@ impl Response {
     pub fn feed(&mut self, mut input: &[u8]) -> Result<()> {
         while !input.is_empty() {
             match self.state {
-                State::Headers | State::ChunkSize | State::Trailers => {
+                State::Headers => {
+                    // Scan only new bytes, plus the possible delimiter spanning
+                    // the previous fragment. Complete headers need no copy.
+                    let available = &input[..input.len().min(LIMIT + 1 - self.buf.len())];
+                    let end = header_end(&self.buf, available);
+                    let used = end.unwrap_or(available.len());
+                    ensure!(
+                        self.buf.len() + used <= LIMIT,
+                        "HTTP headers/line exceed 32 KiB"
+                    );
+                    if self.buf.is_empty() && end.is_some() {
+                        self.headers(&input[..used])?;
+                    } else {
+                        self.buf.extend_from_slice(&input[..used]);
+                        if end.is_some() {
+                            let mut buf = std::mem::take(&mut self.buf);
+                            self.headers(&buf)?;
+                            buf.clear();
+                            self.buf = buf;
+                        }
+                    }
+                    input = &input[used..];
+                }
+                State::ChunkSize | State::Trailers => {
                     self.buf.push(input[0]);
                     input = &input[1..];
                     ensure!(self.buf.len() <= LIMIT, "HTTP headers/line exceed 32 KiB");
-                    if matches!(self.state, State::Headers) {
-                        if self.buf.ends_with(b"\r\n\r\n") {
-                            self.headers()?;
-                            self.buf.clear();
-                        }
-                    } else if self.buf.ends_with(b"\r\n") {
+                    if self.buf.ends_with(b"\r\n") {
                         if matches!(self.state, State::ChunkSize) {
                             let line = std::str::from_utf8(&self.buf[..self.buf.len() - 2])?;
                             let size = line.split(';').next().unwrap();
@@ -106,13 +124,10 @@ impl Response {
         }
         Ok(())
     }
-    fn headers(&mut self) -> Result<()> {
+    fn headers(&mut self, bytes: &[u8]) -> Result<()> {
         let mut headers = [httparse::EMPTY_HEADER; 128];
         let mut response = httparse::Response::new(&mut headers);
-        ensure!(
-            response.parse(&self.buf)?.is_complete(),
-            "incomplete header"
-        );
+        ensure!(response.parse(bytes)?.is_complete(), "incomplete header");
         let status = response.code.unwrap();
         ensure!((100..600).contains(&status), "invalid HTTP status");
         ensure!(status != 101, "protocol upgrades are unsupported");
@@ -158,6 +173,18 @@ impl Response {
         };
         Ok(())
     }
+}
+
+// Return the number of new bytes through the first CRLFCRLF. A partial header
+// never contains a full delimiter, so only its last three bytes can matter.
+fn header_end(previous: &[u8], input: &[u8]) -> Option<usize> {
+    const END: &[u8] = b"\r\n\r\n";
+    for used in 1..=input.len().min(3) {
+        if previous.ends_with(&END[..4 - used]) && input[..used] == END[4 - used..] {
+            return Some(used);
+        }
+    }
+    input.windows(4).position(|part| part == END).map(|p| p + 4)
 }
 
 #[cfg(test)]
@@ -248,6 +275,110 @@ mod tests {
             &b"HTTP/1.1 999 Bad\r\nContent-Length: 0\r\n\r\n"[..],
         ] {
             assert!(Response::default().feed(bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn response_framing_at_every_pair_of_splits() {
+        for bytes in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello"[..],
+            &b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX: yes\r\n\r\n"[..],
+            &b"HTTP/1.0 200 OK\r\n\r\nhello"[..],
+        ] {
+            for first in 0..=bytes.len() {
+                for second in first..=bytes.len() {
+                    let mut r = Response::default();
+                    for part in [&bytes[..first], &bytes[first..second], &bytes[second..]] {
+                        r.feed(part).unwrap();
+                    }
+                    if bytes.starts_with(b"HTTP/1.0") {
+                        assert!(!r.done());
+                        r.eof().unwrap();
+                        assert!(r.close);
+                    }
+                    assert!(r.done(), "first={first}, second={second}");
+                    assert_eq!(r.status, if bytes.starts_with(b"HTTP/1.1 103") { 204 } else { 200 });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn header_limit_excludes_the_body_and_resets_after_informational() {
+        for size in [LIMIT, LIMIT + 1] {
+            let mut bytes = b"HTTP/1.1 200 OK\r\nContent-Length: 65536\r\nX-Padding: ".to_vec();
+            bytes.resize(size - 4, b'x');
+            bytes.extend_from_slice(b"\r\n\r\n");
+            bytes.resize(size + 65536, b'b');
+            for split in [0, 1, size - 4, size - 3, size - 2, size - 1, size, size + 1] {
+                let mut r = Response::default();
+                let result = r
+                    .feed(&bytes[..split])
+                    .and_then(|_| r.feed(&bytes[split..]));
+                if size == LIMIT {
+                    result.unwrap();
+                    assert!(r.done());
+                    assert_eq!(r.status, 200);
+                    assert!(r.buf.is_empty());
+                } else {
+                    assert_eq!(
+                        result.unwrap_err().to_string(),
+                        "HTTP headers/line exceed 32 KiB"
+                    );
+                }
+            }
+        }
+        let mut bytes = b"HTTP/1.1 103 Early Hints\r\nX-Padding: ".to_vec();
+        bytes.resize(LIMIT - 4, b'x');
+        bytes.extend_from_slice(b"\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        for chunk in [1, 3, 127, LIMIT, bytes.len()] {
+            let mut r = Response::default();
+            for part in bytes.chunks(chunk) {
+                r.feed(part).unwrap();
+            }
+            assert!(r.done());
+            assert_eq!(r.status, 200);
+        }
+    }
+
+    #[test]
+    fn malformed_headers_and_extra_responses_fail_at_every_split() {
+        for bytes in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: -1\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 1\r\n\r\nx"[..],
+            &b"HTTP/1.1 200 OK\r\nX: \xff\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nBad field: x\r\n\r\n"[..],
+            &b"HTTP/1.1 101 Switching Protocols\r\n\r\n"[..],
+            &b"HTTP/1.1 099 Bad\r\n\r\n"[..],
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"[..],
+        ] {
+            for split in 0..=bytes.len() {
+                let mut r = Response::default();
+                assert!(
+                    r.feed(&bytes[..split]).and_then(|_| r.feed(&bytes[split..])).is_err(),
+                    "split={split}, bytes={bytes:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn partial_headers_and_bodies_never_complete_early() {
+        let bytes = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+        for prefix in 0..bytes.len() {
+            for chunk in [1, 2, 7, bytes.len()] {
+                let mut r = Response::default();
+                for part in bytes[..prefix].chunks(chunk) {
+                    r.feed(part).unwrap();
+                }
+                assert!(!r.done());
+                assert!(r.eof().is_err());
+                r.feed(&bytes[prefix..]).unwrap();
+                assert!(r.done());
+            }
         }
     }
 }
