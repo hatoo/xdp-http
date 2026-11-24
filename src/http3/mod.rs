@@ -1,5 +1,6 @@
 pub mod proto;
 pub mod qpack;
+mod receive;
 
 use crate::{
     Stats,
@@ -253,6 +254,7 @@ pub fn run_worker(
     let timeout = Duration::from_secs(args.timeout);
     let duration = Duration::from_secs(args.duration);
     let remote = IpEndpoint::new(IpAddress::Ipv4(args.target), args.port);
+    let mut receiver = receive::DatagramReceiver::new(remote);
     let mut clients: Vec<Option<Client>> = (0..connections.len()).map(|_| None).collect();
     let mut stats = Stats::default();
     let mut histogram = Histogram::<u64>::new(3)?;
@@ -290,11 +292,7 @@ pub fn run_worker(
                     let (bytes, metadata) = socket
                         .recv()
                         .map_err(|e| anyhow::anyhow!("UDP receive: {e:?}"))?;
-                    if metadata.endpoint == remote {
-                        // QUIC decrypts packets in place. smoltcp owns the borrowed
-                        // datagram, so keep the decryptable copy worker-local.
-                        client.receive(&mut bytes.to_vec(), now)?;
-                    }
+                    receiver.receive(client, bytes, metadata.endpoint, now)?;
                 }
                 if !client.poll(
                     now,

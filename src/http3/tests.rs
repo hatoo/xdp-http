@@ -57,15 +57,23 @@ fn aioquic_interoperability() {
             );
             let mut stats = Stats::default();
             let mut hist = Histogram::new(3).unwrap();
+            let remote = smoltcp::wire::IpEndpoint::new(
+                smoltcp::wire::Ipv4Address::LOCALHOST.into(),
+                port.trim().parse().unwrap(),
+            );
+            let mut receiver = receive::DatagramReceiver::new(remote);
             let deadline = Instant::now() + Duration::from_secs(10);
             let result = loop {
                 let now = Instant::now();
                 assert!(now < deadline, "hung on {path}: {stats:?}");
                 let mut buf = [0; 65536];
-                if let Ok(n) = socket.recv(&mut buf)
-                    && let Err(e) = c.receive(&mut buf[..n], now)
-                {
-                    break Err(e);
+                if let Ok(n) = socket.recv(&mut buf) {
+                    let original = buf[..n].to_vec();
+                    let result = receiver.receive(&mut c, &buf[..n], remote, now);
+                    assert_eq!(&buf[..n], original);
+                    if let Err(e) = result {
+                        break Err(e);
+                    }
                 }
                 if let Err(e) = c.poll(
                     now,
@@ -102,6 +110,7 @@ fn aioquic_interoperability() {
             }
             result.unwrap();
             assert_eq!(stats.started, 4, "{path}");
+            assert_eq!(hist.len(), stats.completed, "{path}");
             if ["/truncated", "/reset", "/stall"].contains(&path) {
                 assert_eq!((stats.completed, stats.errors), (0, 4), "{path}");
                 assert_eq!(stats.timeouts, if path == "/stall" { 4 } else { 0 });
