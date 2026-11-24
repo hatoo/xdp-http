@@ -223,7 +223,11 @@ fn run(disrupt: bool) {
     server.join().unwrap();
     assert_eq!(received.len(), STREAMS + 1);
     assert!(received.values().all(|n| *n == BODY));
-    assert_eq!(finished.len(), STREAMS);
+    assert_eq!(finished.len(), STREAMS + 1);
+    assert!(
+        finished.contains(&3),
+        "peer unidirectional FIN must be reported"
+    );
     assert_eq!(limits.len(), STREAMS + 1);
     assert!(credits > 50);
     assert!(queue_peak > 0);

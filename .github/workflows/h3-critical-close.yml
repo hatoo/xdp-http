@@ -1,0 +1,110 @@
+name: H3 critical stream closure and AF_XDP
+
+on:
+  push:
+  pull_request:
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+permissions:
+  contents: read
+
+jobs:
+  critical-close:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out qualified ordinary protocol fixtures
+        uses: actions/checkout@v4
+        with:
+          ref: 10886150dd116a2be778d5b9e6b235821ac3e404
+          path: .ci-fixtures
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libclang-dev libelf-dev zlib1g-dev iproute2 ethtool python3-venv
+          python -m venv .venv
+          .venv/bin/python -m pip install -r scripts/h2-requirements.txt -r scripts/h3-requirements.txt
+          mkdir -p ci-results
+      - name: Rust and independent protocol regressions
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked 2>&1 | tee ci-results/debug-tests.log
+          cargo test --locked --release 2>&1 | tee ci-results/release-tests.log
+          cargo test --locked --release quic::conn::tests::uni_finished -- --nocapture 2>&1 | tee ci-results/event-bounds.log
+          .venv/bin/python -m unittest discover -s scripts -p 'test_*.py' -v 2>&1 | tee ci-results/script-tests.log
+          .venv/bin/python -m unittest discover -s .ci-fixtures/tests -p 'test_h*_server.py' -v 2>&1 | tee ci-results/fixture-tests.log
+          XDP_HTTP_H2_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release hyper_h2_interoperability -- --ignored --nocapture 2>&1 | tee ci-results/interop-h2.log
+          XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release aioquic_interoperability -- --ignored --nocapture 2>&1 | tee ci-results/interop-h3.log
+          XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release aioquic_critical_stream_closure -- --ignored --nocapture 2>&1 | tee ci-results/interop-critical.log
+          XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release aioquic_critical_fix_under_disruption -- --ignored --nocapture 2>&1 | tee ci-results/interop-disruption.log
+      - name: Build and identify actual candidate
+        run: |
+          cargo build --locked --release
+          git rev-parse HEAD | tee ci-results/revision.txt
+          git -C .ci-fixtures rev-parse HEAD | tee ci-results/fixture-revision.txt
+          rustc -Vv > ci-results/rustc.txt
+          uname -a > ci-results/kernel.txt
+          lscpu > ci-results/cpu.txt
+          sha256sum target/release/xdp-http | tee ci-results/sha256.txt
+          git ls-files 'src/*' Cargo.toml Cargo.lock 'scripts/*' .github/workflows/h3-critical-close.yml | xargs sha256sum > ci-results/sources.txt
+          git -C .ci-fixtures ls-files 'scripts/*' | sed 's|^|.ci-fixtures/|' | xargs sha256sum > ci-results/fixture-sources.txt
+          .venv/bin/python - <<'PY'
+          from pathlib import Path
+          import sys
+          root = Path.cwd()
+          records = root / 'ci-results/native-records'
+          records.mkdir()
+          wrapper = root / 'ci-results/recorded-client'
+          wrapper.write_text('#!' + sys.executable + '\n' + '''import hashlib, json, subprocess, sys, time
+          from pathlib import Path
+          root = Path(__file__).resolve().parent.parent
+          binary = root / 'target/release/xdp-http'
+          before = hashlib.sha256(binary.read_bytes()).hexdigest()
+          result = subprocess.run([str(binary), *sys.argv[1:]], capture_output=True, text=True)
+          (root / 'ci-results/native-records' / (str(time.time_ns()) + '.json')).write_text(json.dumps(dict(
+              command=[str(binary), *sys.argv[1:]], sha256=before, status=result.returncode,
+              stdout=result.stdout, stderr=result.stderr)))
+          print(result.stdout, end='')
+          print(result.stderr, end='', file=sys.stderr)
+          if hashlib.sha256(binary.read_bytes()).hexdigest() != before:
+              raise SystemExit(2)
+          raise SystemExit(result.returncode)
+          ''')
+          wrapper.chmod(0o755)
+          PY
+      - name: H1 H2 H3 AF_XDP with one and two workers
+        run: |
+          sudo env XDP_HTTP_BIN="$PWD/ci-results/recorded-client" \
+            XDP_HTTP_H2_PYTHON="$PWD/.venv/bin/python" XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" \
+            unshare --net bash .ci-fixtures/scripts/smoke.sh 2>&1 | tee ci-results/af-xdp-smoke.log
+          sha256sum --check ci-results/sha256.txt
+      - name: H3 with initially blocked writes
+        run: |
+          sudo env XDP_HTTP_BIN="$PWD/ci-results/recorded-client" XDP_HTTP_H3=1 \
+            XDP_HTTP_H3_MAX_DATA=32 XDP_HTTP_H3_MAX_STREAM_DATA=32 \
+            XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" \
+            unshare --net bash .ci-fixtures/scripts/smoke.sh 2>&1 | tee ci-results/small-window-smoke.log
+          sha256sum --check ci-results/sha256.txt
+      - name: Critical and unknown stream closure over AF_XDP
+        run: |
+          sudo .venv/bin/python scripts/smoke_critical.py --binary "$PWD/target/release/xdp-http" \
+            --output "$PWD/ci-results/critical" 2>&1 | tee ci-results/critical-smoke.log
+          sha256sum --check ci-results/sha256.txt
+      - name: Preserve native evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: h3-critical-close-${{ github.sha }}
+          path: ci-results/
+          if-no-files-found: warn

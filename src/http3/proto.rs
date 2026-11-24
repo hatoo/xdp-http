@@ -27,6 +27,7 @@ pub const STREAM_QPACK_DECODER: u64 = 0x03;
 // Error codes (RFC 9114 Section 8.1)
 /// Nothing went wrong; the connection is simply done with
 pub const H3_NO_ERROR: u64 = 0x100;
+pub const H3_CLOSED_CRITICAL_STREAM: u64 = 0x104;
 /// The request is cancelled: what shb resets a request stream with when
 /// the server has answered before the request had all been sent
 pub const H3_REQUEST_CANCELLED: u64 = 0x10c;
@@ -203,6 +204,8 @@ impl ResponseReader {
 /// unknown stream types must be discarded.
 #[derive(Default)]
 pub struct UniReader {
+    /// RESET may arrive before the bytes identifying this stream's type.
+    pub(super) closed: bool,
     kind: Option<u64>,
     pending: Vec<u8>,
     skip: u64,
