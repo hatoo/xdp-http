@@ -13,6 +13,26 @@ use xsk_rs::{
 const BATCH: usize = 64;
 const FRAMES: usize = 4096;
 
+// Publish only contiguous FIFO prefixes. The ring's reservation is all-or-nothing:
+// progressively smaller prefixes let a partly full ring make progress. Keep the
+// reduced limit for this turn so a full ring costs at most seven failed attempts.
+fn submit_pending<T>(pending: &mut VecDeque<T>, mut produce: impl FnMut(&[T]) -> usize) {
+    let mut limit = BATCH;
+    while !pending.is_empty() {
+        let (front, _) = pending.as_slices();
+        let count = front.len().min(limit);
+        let submitted = produce(&front[..count]);
+        if submitted == 0 {
+            if count == 1 {
+                break;
+            }
+            limit = count / 2;
+        } else {
+            pending.drain(..submitted);
+        }
+    }
+}
+
 pub struct XdpDevice {
     tx: TxQueue,
     rx: RxQueue,
@@ -83,13 +103,11 @@ impl XdpDevice {
         // TX frames return to free_tx; submitted frames are not accessed meanwhile.
         let n = unsafe { self.completion.consume(&mut self.scratch) };
         self.free_tx.extend_from_slice(&self.scratch[..n]);
-        while let Some(frame) = self.pending_tx.front() {
-            // SAFETY: pending_tx owns this frame, and it is not in another ring.
-            if unsafe { self.tx.produce_one(frame) } == 0 {
-                break;
-            }
-            self.pending_tx.pop_front();
-        }
+        submit_pending(&mut self.pending_tx, |frames| {
+            // SAFETY: pending_tx exclusively owns these distinct UMEM frames;
+            // only the submitted prefix leaves it, and only completions recycle it.
+            unsafe { self.tx.produce(frames) }
+        });
         if self.tx.needs_wakeup() {
             self.tx.wakeup()?;
         }
@@ -127,6 +145,9 @@ impl XdpDevice {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;
 
 pub struct Rx(Vec<u8>);
 impl RxToken for Rx {
