@@ -58,6 +58,14 @@ impl<T> Streams<T> {
                     self.storage = Storage::Sparse(tree);
                 }
             }
+            Storage::Sparse(tree) if tree.is_empty() => {
+                // A slow request can make one window sparse without making
+                // later windows sparse. Once it drains, recover reusable slots
+                // on the next insert without moving any live requests.
+                let mut slots = VecDeque::new();
+                slots.push_back(Some(value));
+                self.storage = Storage::Dense { base: id, slots };
+            }
             Storage::Sparse(tree) => {
                 let previous = tree.insert(id, value);
                 debug_assert!(previous.is_none());
@@ -141,6 +149,10 @@ impl<T> Streams<T> {
         removed
     }
 }
+
+#[cfg(test)]
+#[path = "stream_recovery_tests.rs"]
+mod recovery_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1,0 +1,1888 @@
+{
+  "baseline": "9c9213e1b7840dc318a168a51a169e461be4a685",
+  "candidate": "87cc3c38844fd73be13cc9849193052cb0d1a7e5",
+  "compiler": "rustc 1.100.0 (0ef1bc386 2026-11-09)\nbinary: rustc\ncommit-hash: 0ef1bc386059596dada8fb65b50425aab2ea637a\ncommit-date: 2026-11-09\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.0\nLLVM version: 23.1.5\n",
+  "binary_sha256": {
+    "xdp-baseline": "7a013ab65589cf4a8c03a5fe07fb14626738b928abb4143503b6039dd8815d92",
+    "shb-fixed": "76a2ffec021125f502c135d5f5461112571519d48a15d99a580b40b5ba7428bd",
+    "hfast-fixed": "18bec9f1bd10bb92d724bc3182d006dfe1cbeecfe43d787b6218d9bb2b375a4e",
+    "xdp-candidate": "34636e4705b41c3dc327637d449cb96600306332fa5c53fadafd0548ef8f78a1",
+    "hfast-peer": "ae99b38266ce3dfdbdc222d2585dad23d9221621745ceb9ddcd7a78034706fc8"
+  },
+  "peer_revision": "a224d0630f3777d2f442e776ff11c3547bcf9dca",
+  "workload": {
+    "protocol": "H2 prior knowledge",
+    "method": "GET",
+    "path": "/",
+    "body_bytes": 13,
+    "connections": 64,
+    "parallel": 32,
+    "shb_linger_us": 1,
+    "client_workers": [
+      1,
+      2
+    ],
+    "client_cpus": [
+      17,
+      19
+    ],
+    "server_workers": 8,
+    "server_cpus": [
+      0,
+      2,
+      4,
+      6,
+      8,
+      10,
+      12,
+      14
+    ],
+    "warmup_seconds": 1,
+    "measured_seconds": 5,
+    "repeats_per_binary_per_phase": 3,
+    "xdp_mode": "WSL/veth generic/SKB copy; offloads disabled; fresh namespaces"
+  },
+  "summary": {
+    "primary": [
+      {
+        "workers": 1,
+        "tool": "xdp",
+        "median_rps": {
+          "baseline": 2608703.8,
+          "candidate": 3142547.18
+        },
+        "median_paired_change": 22.431873988484007,
+        "pairs": [
+          {
+            "pair": 1,
+            "rps": 22.431873988484007,
+            "p99": -13.667649950835791,
+            "cpu_per_request": -18.35872336322042
+          },
+          {
+            "pair": 2,
+            "rps": 40.58304361813878,
+            "p99": -87.34308717859925,
+            "cpu_per_request": -28.58111070845699
+          },
+          {
+            "pair": 3,
+            "rps": 20.463932317651402,
+            "p99": -8.73161764705882,
+            "cpu_per_request": -16.992260429526862
+          }
+        ]
+      },
+      {
+        "workers": 1,
+        "tool": "shb",
+        "median_rps": {
+          "baseline": 2496340.454431074,
+          "candidate": 2345306.588548871
+        },
+        "median_paired_change": -6.050211044495701,
+        "pairs": [
+          {
+            "pair": 1,
+            "rps": -2.1577201007633273,
+            "p99": 55.79041311850814,
+            "cpu_per_request": 1.6303644581262988
+          },
+          {
+            "pair": 2,
+            "rps": -6.050211044495701,
+            "p99": 44.65994189477269,
+            "cpu_per_request": 6.600517746077106
+          },
+          {
+            "pair": 3,
+            "rps": -30.023022375444064,
+            "p99": 547.8607814645566,
+            "cpu_per_request": 35.24427153393985
+          }
+        ]
+      },
+      {
+        "workers": 2,
+        "tool": "xdp",
+        "median_rps": {
+          "baseline": 4785923.14,
+          "candidate": 5477680.22
+        },
+        "median_paired_change": 20.04626635103046,
+        "pairs": [
+          {
+            "pair": 1,
+            "rps": 20.04626635103046,
+            "p99": -11.43740340030912,
+            "cpu_per_request": -16.98663307423709
+          },
+          {
+            "pair": 2,
+            "rps": 13.660692609598502,
+            "p99": 4.292527821939585,
+            "cpu_per_request": -12.128611599250029
+          },
+          {
+            "pair": 3,
+            "rps": 35.36033939533121,
+            "p99": -63.00034806822137,
+            "cpu_per_request": -25.832421331040322
+          }
+        ]
+      },
+      {
+        "workers": 2,
+        "tool": "shb",
+        "median_rps": {
+          "baseline": 4796685.964435236,
+          "candidate": 4709230.210599874
+        },
+        "median_paired_change": -7.678427898486162,
+        "pairs": [
+          {
+            "pair": 1,
+            "rps": 1.3776007018113656,
+            "p99": -0.5964319645307747,
+            "cpu_per_request": -1.9752060572751695
+          },
+          {
+            "pair": 2,
+            "rps": -7.678427898486162,
+            "p99": 57.47392310042332,
+            "cpu_per_request": 3.7764811537094545
+          },
+          {
+            "pair": 3,
+            "rps": -8.491499298083038,
+            "p99": 251.13298103479428,
+            "cpu_per_request": 6.8055615158813865
+          }
+        ]
+      }
+    ],
+    "confirmation": [
+      {
+        "workers": 1,
+        "tool": "xdp",
+        "median_rps": {
+          "baseline": 2612580.62,
+          "candidate": 3059334.28
+        },
+        "median_paired_change": 18.6484341665756,
+        "pairs": [
+          {
+            "pair": 1,
+            "rps": 17.100090867243733,
+            "p99": 0.0,
+            "cpu_per_request": -14.661817880987616
+          },
+          {
+            "pair": 2,
+            "rps": 18.6484341665756,
+            "p99": -5.653021442495132,
+            "cpu_per_request": -16.15726737292692
+          },
+          {
+            "pair": 3,
+            "rps": 19.03049407990405,
+            "p99": -8.706070287539935,
+            "cpu_per_request": -15.950934831499408
+          }
+        ]
+      },
+      {
+        "workers": 1,
+        "tool": "shb",
+        "median_rps": {
+          "baseline": 2421209.7740850183,
+          "candidate": 2447742.7258742983
+        },
+        "median_paired_change": 0.36082694867776155,
+        "pairs": [
+          {
+            "pair": 1,
+            "rps": 0.36082694867776155,
+            "p99": 12.186878914013576,
+            "cpu_per_request": 1.8429101057316544
+          },
+          {
+            "pair": 2,
+            "rps": -0.3072868229154424,
+            "p99": 23.584740175293195,
+            "cpu_per_request": 2.5688766579408107
+          },
+          {
+            "pair": 3,
+            "rps": 2.197857500357814,
+            "p99": 9.325486823785845,
+            "cpu_per_request": -0.7682539728899651
+          }
+        ]
+      },
+      {
+        "workers": 2,
+        "tool": "xdp",
+        "median_rps": {
+          "baseline": 4768364.69,
+          "candidate": 5740856.6
+        },
+        "median_paired_change": 19.18180323064036,
+        "pairs": [
+          {
+            "pair": 1,
+            "rps": 21.014547022828477,
+            "p99": -14.415781487101665,
+            "cpu_per_request": -17.278497845583416
+          },
+          {
+            "pair": 2,
+            "rps": 19.18180323064036,
+            "p99": -9.134615384615385,
+            "cpu_per_request": -16.063694967831655
+          },
+          {
+            "pair": 3,
+            "rps": 14.501289245264548,
+            "p99": 7.428571428571429,
+            "cpu_per_request": -12.763870492950302
+          }
+        ]
+      },
+      {
+        "workers": 2,
+        "tool": "shb",
+        "median_rps": {
+          "baseline": 5093317.65574546,
+          "candidate": 4909632.585737445
+        },
+        "median_paired_change": -3.6173305545805334,
+        "pairs": [
+          {
+            "pair": 1,
+            "rps": -3.838399140501614,
+            "p99": 2.9056534508076215,
+            "cpu_per_request": 2.6902147047079605
+          },
+          {
+            "pair": 2,
+            "rps": -3.6173305545805334,
+            "p99": 11.883587401170349,
+            "cpu_per_request": 2.725616629421679
+          },
+          {
+            "pair": 3,
+            "rps": 3.124878947475196,
+            "p99": 18.823661205246566,
+            "cpu_per_request": 0.10462469743932612
+          }
+        ]
+      }
+    ],
+    "dense": [
+      {
+        "workers": 1,
+        "tool": "xdp",
+        "median_rps": {
+          "baseline": 3267966.12,
+          "candidate": 3152794.07
+        },
+        "median_paired_change": -4.226646608984764,
+        "pairs": [
+          {
+            "pair": 1,
+            "rps": -5.263486324758282,
+            "p99": 44.09127954360228,
+            "cpu_per_request": 5.426862044898373
+          },
+          {
+            "pair": 2,
+            "rps": -4.226646608984764,
+            "p99": 6.1050061050061055,
+            "cpu_per_request": 4.01920009384118
+          },
+          {
+            "pair": 3,
+            "rps": -2.03353454594567,
+            "p99": -3.546099290780147,
+            "cpu_per_request": 2.1042670881137537
+          }
+        ]
+      },
+      {
+        "workers": 1,
+        "tool": "shb",
+        "median_rps": {
+          "baseline": 2361939.1372591727,
+          "candidate": 2497480.509155985
+        },
+        "median_paired_change": 6.434638909322743,
+        "pairs": [
+          {
+            "pair": 1,
+            "rps": 6.434638909322743,
+            "p99": -43.253603736485005,
+            "cpu_per_request": -5.406686150306028
+          },
+          {
+            "pair": 2,
+            "rps": -1.7456290985869427,
+            "p99": -1.1577515524978321,
+            "cpu_per_request": 1.7443016585095839
+          },
+          {
+            "pair": 3,
+            "rps": 6.6685293890061725,
+            "p99": -59.85726794896124,
+            "cpu_per_request": -6.5572690201487145
+          }
+        ]
+      },
+      {
+        "workers": 2,
+        "tool": "xdp",
+        "median_rps": {
+          "baseline": 5539792.85,
+          "candidate": 5767917.24
+        },
+        "median_paired_change": 4.117922748681857,
+        "pairs": [
+          {
+            "pair": 1,
+            "rps": 4.9337204150986524,
+            "p99": -19.744318181818176,
+            "cpu_per_request": -4.736490818836414
+          },
+          {
+            "pair": 2,
+            "rps": -1.3194560377590814,
+            "p99": -3.0575539568345356,
+            "cpu_per_request": 1.356705648252854
+          },
+          {
+            "pair": 3,
+            "rps": 4.117922748681857,
+            "p99": -5.737704918032782,
+            "cpu_per_request": -3.954786704649349
+          }
+        ]
+      },
+      {
+        "workers": 2,
+        "tool": "shb",
+        "median_rps": {
+          "baseline": 5002917.646659473,
+          "candidate": 4858674.996011407
+        },
+        "median_paired_change": -2.4409673520323305,
+        "pairs": [
+          {
+            "pair": 1,
+            "rps": 12.680194529930432,
+            "p99": -3.620949107144167,
+            "cpu_per_request": -5.236281396725772
+          },
+          {
+            "pair": 2,
+            "rps": -23.20969634030098,
+            "p99": 252.36724346820517,
+            "cpu_per_request": 20.958334853008754
+          },
+          {
+            "pair": 3,
+            "rps": -2.4409673520323305,
+            "p99": 20.69050072918146,
+            "cpu_per_request": 0.8556125390085434
+          }
+        ]
+      }
+    ],
+    "dense-confirmation": [
+      {
+        "workers": 1,
+        "tool": "xdp",
+        "median_rps": {
+          "baseline": 3267187.38,
+          "candidate": 3277972.04
+        },
+        "median_paired_change": -0.23589402674935034,
+        "pairs": [
+          {
+            "pair": 1,
+            "rps": 0.330090036035835,
+            "p99": -3.143189755529685,
+            "cpu_per_request": -0.3965849005616251
+          },
+          {
+            "pair": 2,
+            "rps": -1.5567683421675471,
+            "p99": 4.518430439952437,
+            "cpu_per_request": 1.512283032870454
+          },
+          {
+            "pair": 3,
+            "rps": -0.23589402674935034,
+            "p99": 3.1605562579013924,
+            "cpu_per_request": 0.471191109888891
+          }
+        ]
+      },
+      {
+        "workers": 1,
+        "tool": "shb",
+        "median_rps": {
+          "baseline": 2597340.9559462913,
+          "candidate": 2580845.300083137
+        },
+        "median_paired_change": -0.9261391924700657,
+        "pairs": [
+          {
+            "pair": 1,
+            "rps": -1.3296699324901295,
+            "p99": -0.16217761420594945,
+            "cpu_per_request": 1.5401750466000452
+          },
+          {
+            "pair": 2,
+            "rps": -0.9261391924700657,
+            "p99": -0.9555610744192977,
+            "cpu_per_request": 0.6871525708664894
+          },
+          {
+            "pair": 3,
+            "rps": 0.22570356432791705,
+            "p99": -9.210750135478174,
+            "cpu_per_request": -0.11112198472211787
+          }
+        ]
+      },
+      {
+        "workers": 2,
+        "tool": "xdp",
+        "median_rps": {
+          "baseline": 6015436.64,
+          "candidate": 6011961.48
+        },
+        "median_paired_change": -0.0829205043737069,
+        "pairs": [
+          {
+            "pair": 1,
+            "rps": -0.0829205043737069,
+            "p99": -3.616636528028938,
+            "cpu_per_request": 0.17553075433773824
+          },
+          {
+            "pair": 2,
+            "rps": -0.20446973939863833,
+            "p99": 0.5565862708719838,
+            "cpu_per_request": 0.2259394346963539
+          },
+          {
+            "pair": 3,
+            "rps": -0.05777070241070881,
+            "p99": -3.3395176252319136,
+            "cpu_per_request": -0.2141297602149428
+          }
+        ]
+      },
+      {
+        "workers": 2,
+        "tool": "shb",
+        "median_rps": {
+          "baseline": 5144794.418133236,
+          "candidate": 5431473.471249364
+        },
+        "median_paired_change": -0.06760290646714573,
+        "pairs": [
+          {
+            "pair": 1,
+            "rps": -0.06760290646714573,
+            "p99": -3.5687457296978975,
+            "cpu_per_request": -0.042417755229640086
+          },
+          {
+            "pair": 2,
+            "rps": -5.5531350182962065,
+            "p99": 4.144645206532638,
+            "cpu_per_request": 3.4596245471406384
+          },
+          {
+            "pair": 3,
+            "rps": 8.367197905958236,
+            "p99": -4.243248563809798,
+            "cpu_per_request": -5.31618614235756
+          }
+        ]
+      }
+    ]
+  },
+  "measured_trials": [
+    {
+      "phase": "primary",
+      "pair": 1,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 13147597,
+      "rps": 2629153.99,
+      "p50_us": 813.0,
+      "p99_us": 1017.0,
+      "client_cpu_seconds": 5.021183000000001,
+      "server_cpu_seconds": 3.35,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "primary",
+      "pair": 1,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 12392600,
+      "rps": 2476673.507150719,
+      "p50_us": 789.645,
+      "p99_us": 1156.3509999999999,
+      "client_cpu_seconds": 4.2621780000000005,
+      "server_cpu_seconds": 4.68
+    },
+    {
+      "phase": "primary",
+      "pair": 1,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 23931206,
+      "rps": 4785923.14,
+      "p50_us": 424.0,
+      "p99_us": 647.0,
+      "client_cpu_seconds": 10.03026,
+      "server_cpu_seconds": 6.55,
+      "forwarded_packets": 752422,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "primary",
+      "pair": 1,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 23999492,
+      "rps": 4796685.964435236,
+      "p50_us": 408.507,
+      "p99_us": 568.38,
+      "client_cpu_seconds": 9.055605,
+      "server_cpu_seconds": 9.55
+    },
+    {
+      "phase": "primary",
+      "pair": 1,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 16096520,
+      "rps": 3218922.5,
+      "p50_us": 675.0,
+      "p99_us": 878.0,
+      "client_cpu_seconds": 5.018818,
+      "server_cpu_seconds": 4.03,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "primary",
+      "pair": 1,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 12124668,
+      "rps": 2423233.825056648,
+      "p50_us": 792.885,
+      "p99_us": 1801.484,
+      "client_cpu_seconds": 4.238015,
+      "server_cpu_seconds": 4.67
+    },
+    {
+      "phase": "primary",
+      "pair": 1,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 28728901,
+      "rps": 5745322.04,
+      "p50_us": 347.0,
+      "p99_us": 573.0,
+      "client_cpu_seconds": 9.995733,
+      "server_cpu_seconds": 7.7,
+      "forwarded_packets": 903859,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "primary",
+      "pair": 1,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 24328200,
+      "rps": 4862765.143944982,
+      "p50_us": 401.997,
+      "p99_us": 564.99,
+      "client_cpu_seconds": 8.998318,
+      "server_cpu_seconds": 9.5
+    },
+    {
+      "phase": "primary",
+      "pair": 2,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 10452670,
+      "rps": 2090207.94,
+      "p50_us": 834.0,
+      "p99_us": 11551.0,
+      "client_cpu_seconds": 5.001411000000001,
+      "server_cpu_seconds": 3.15,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "primary",
+      "pair": 2,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 12493012,
+      "rps": 2496340.454431074,
+      "p50_us": 784.074,
+      "p99_us": 1150.671,
+      "client_cpu_seconds": 4.321962,
+      "server_cpu_seconds": 4.66
+    },
+    {
+      "phase": "primary",
+      "pair": 2,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 24098686,
+      "rps": 4819326.8,
+      "p50_us": 421.0,
+      "p99_us": 629.0,
+      "client_cpu_seconds": 10.029247,
+      "server_cpu_seconds": 6.56,
+      "forwarded_packets": 760528,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "primary",
+      "pair": 2,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 25517108,
+      "rps": 5100899.067686754,
+      "p50_us": 389.987,
+      "p99_us": 526.999,
+      "client_cpu_seconds": 9.192933,
+      "server_cpu_seconds": 9.54
+    },
+    {
+      "phase": "primary",
+      "pair": 2,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 14694099,
+      "rps": 2938477.94,
+      "p50_us": 688.0,
+      "p99_us": 1462.0,
+      "client_cpu_seconds": 5.02136,
+      "server_cpu_seconds": 3.98,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "primary",
+      "pair": 2,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 11735484,
+      "rps": 2345306.588548871,
+      "p50_us": 822.305,
+      "p99_us": 1664.56,
+      "client_cpu_seconds": 4.327869,
+      "server_cpu_seconds": 4.62
+    },
+    {
+      "phase": "primary",
+      "pair": 2,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 27389964,
+      "rps": 5477680.22,
+      "p50_us": 360.0,
+      "p99_us": 656.0,
+      "client_cpu_seconds": 10.016452,
+      "server_cpu_seconds": 7.65,
+      "forwarded_packets": 872560,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "primary",
+      "pair": 2,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 23569996,
+      "rps": 4709230.210599874,
+      "p50_us": 403.717,
+      "p99_us": 829.886,
+      "client_cpu_seconds": 8.812133999999999,
+      "server_cpu_seconds": 9.39
+    },
+    {
+      "phase": "primary",
+      "pair": 3,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 13045036,
+      "rps": 2608703.8,
+      "p50_us": 815.0,
+      "p99_us": 1088.0,
+      "client_cpu_seconds": 5.017966,
+      "server_cpu_seconds": 3.4,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "primary",
+      "pair": 3,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 12563292,
+      "rps": 2510193.8821078097,
+      "p50_us": 782.684,
+      "p99_us": 1026.099,
+      "client_cpu_seconds": 4.3369409999999995,
+      "server_cpu_seconds": 4.66
+    },
+    {
+      "phase": "primary",
+      "pair": 3,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 18578843,
+      "rps": 3715539.62,
+      "p50_us": 463.0,
+      "p99_us": 2873.0,
+      "client_cpu_seconds": 9.985452,
+      "server_cpu_seconds": 6.95,
+      "forwarded_packets": 571779,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "primary",
+      "pair": 3,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 23884100,
+      "rps": 4757032.264225521,
+      "p50_us": 404.207,
+      "p99_us": 614.4409999999999,
+      "client_cpu_seconds": 9.212263,
+      "server_cpu_seconds": 9.49
+    },
+    {
+      "phase": "primary",
+      "pair": 3,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 15714913,
+      "rps": 3142547.18,
+      "p50_us": 683.0,
+      "p99_us": 993.0,
+      "client_cpu_seconds": 5.017796000000001,
+      "server_cpu_seconds": 4.07,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "primary",
+      "pair": 3,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 8789800,
+      "rps": 1756557.811215554,
+      "p50_us": 835.706,
+      "p99_us": 6647.692999999999,
+      "client_cpu_seconds": 4.103722,
+      "server_cpu_seconds": 4.42
+    },
+    {
+      "phase": "primary",
+      "pair": 3,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 25149257,
+      "rps": 5029367.04,
+      "p50_us": 360.0,
+      "p99_us": 1063.0,
+      "client_cpu_seconds": 10.025091,
+      "server_cpu_seconds": 7.63,
+      "forwarded_packets": 797864,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "primary",
+      "pair": 3,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 21777872,
+      "rps": 4353088.902899227,
+      "p50_us": 390.307,
+      "p99_us": 2157.505,
+      "client_cpu_seconds": 8.971535000000001,
+      "server_cpu_seconds": 9.02
+    },
+    {
+      "phase": "confirmation",
+      "pair": 1,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 13064805,
+      "rps": 2612580.62,
+      "p50_us": 817.0,
+      "p99_us": 1025.0,
+      "client_cpu_seconds": 5.024292999999999,
+      "server_cpu_seconds": 3.4,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "confirmation",
+      "pair": 1,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 12114296,
+      "rps": 2421209.7740850183,
+      "p50_us": 802.4240000000001,
+      "p99_us": 1280.0159999999998,
+      "client_cpu_seconds": 4.2268040000000004,
+      "server_cpu_seconds": 4.65
+    },
+    {
+      "phase": "confirmation",
+      "pair": 1,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 23843794,
+      "rps": 4768364.69,
+      "p50_us": 427.0,
+      "p99_us": 659.0,
+      "client_cpu_seconds": 10.020495,
+      "server_cpu_seconds": 6.57,
+      "forwarded_packets": 751272,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "confirmation",
+      "pair": 1,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 25482644,
+      "rps": 5093317.65574546,
+      "p50_us": 388.59700000000004,
+      "p99_us": 544.8000000000001,
+      "client_cpu_seconds": 9.128841999999999,
+      "server_cpu_seconds": 9.57
+    },
+    {
+      "phase": "confirmation",
+      "pair": 1,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 15298159,
+      "rps": 3059334.28,
+      "p50_us": 693.0,
+      "p99_us": 1025.0,
+      "client_cpu_seconds": 5.020587999999999,
+      "server_cpu_seconds": 4.07,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "confirmation",
+      "pair": 1,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 12158000,
+      "rps": 2429946.1514339373,
+      "p50_us": 797.825,
+      "p99_us": 1436.01,
+      "client_cpu_seconds": 4.32023,
+      "server_cpu_seconds": 4.65
+    },
+    {
+      "phase": "confirmation",
+      "pair": 1,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 28854072,
+      "rps": 5770414.93,
+      "p50_us": 347.0,
+      "p99_us": 564.0,
+      "client_cpu_seconds": 10.030887000000002,
+      "server_cpu_seconds": 7.92,
+      "forwarded_packets": 906336,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "confirmation",
+      "pair": 1,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 24501796,
+      "rps": 4897815.794624309,
+      "p50_us": 399.977,
+      "p99_us": 560.63,
+      "client_cpu_seconds": 9.013598,
+      "server_cpu_seconds": 9.49
+    },
+    {
+      "phase": "confirmation",
+      "pair": 2,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 13101768,
+      "rps": 2619912.78,
+      "p50_us": 818.0,
+      "p99_us": 1026.0,
+      "client_cpu_seconds": 5.0213730000000005,
+      "server_cpu_seconds": 3.41,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "confirmation",
+      "pair": 2,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 12286460,
+      "rps": 2455287.500829036,
+      "p50_us": 797.994,
+      "p99_us": 1157.261,
+      "client_cpu_seconds": 4.256059,
+      "server_cpu_seconds": 4.69
+    },
+    {
+      "phase": "confirmation",
+      "pair": 2,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 24086436,
+      "rps": 4816890.2,
+      "p50_us": 423.0,
+      "p99_us": 624.0,
+      "client_cpu_seconds": 10.027086,
+      "server_cpu_seconds": 6.59,
+      "forwarded_packets": 758126,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "confirmation",
+      "pair": 2,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 27355316,
+      "rps": 5467622.828464611,
+      "p50_us": 362.966,
+      "p99_us": 545.13,
+      "client_cpu_seconds": 9.621482,
+      "server_cpu_seconds": 9.5
+    },
+    {
+      "phase": "confirmation",
+      "pair": 2,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 15544520,
+      "rps": 3108485.49,
+      "p50_us": 682.0,
+      "p99_us": 968.0,
+      "client_cpu_seconds": 4.994997999999999,
+      "server_cpu_seconds": 4.16,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "confirmation",
+      "pair": 2,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 12248636,
+      "rps": 2447742.7258742983,
+      "p50_us": 797.465,
+      "p99_us": 1430.1979999999999,
+      "client_cpu_seconds": 4.351953,
+      "server_cpu_seconds": 4.69
+    },
+    {
+      "phase": "confirmation",
+      "pair": 2,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 28706116,
+      "rps": 5740856.6,
+      "p50_us": 348.0,
+      "p99_us": 567.0,
+      "client_cpu_seconds": 10.030589999999998,
+      "server_cpu_seconds": 8.02,
+      "forwarded_packets": 909104,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "confirmation",
+      "pair": 2,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 26363828,
+      "rps": 5269840.837281341,
+      "p50_us": 376.216,
+      "p99_us": 609.911,
+      "client_cpu_seconds": 9.525492999999999,
+      "server_cpu_seconds": 9.54
+    },
+    {
+      "phase": "confirmation",
+      "pair": 3,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 12427095,
+      "rps": 2485015.46,
+      "p50_us": 841.0,
+      "p99_us": 1252.0,
+      "client_cpu_seconds": 5.02076,
+      "server_cpu_seconds": 3.32,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "confirmation",
+      "pair": 3,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 12099584,
+      "rps": 2418231.8273292314,
+      "p50_us": 808.3349999999999,
+      "p99_us": 1269.864,
+      "client_cpu_seconds": 4.303445999999999,
+      "server_cpu_seconds": 4.66
+    },
+    {
+      "phase": "confirmation",
+      "pair": 3,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 23440865,
+      "rps": 4687808.57,
+      "p50_us": 435.0,
+      "p99_us": 700.0,
+      "client_cpu_seconds": 10.033284,
+      "server_cpu_seconds": 6.66,
+      "forwarded_packets": 726213,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "confirmation",
+      "pair": 3,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 23819076,
+      "rps": 4760861.429217366,
+      "p50_us": 407.017,
+      "p99_us": 731.983,
+      "client_cpu_seconds": 9.057675,
+      "server_cpu_seconds": 9.56
+    },
+    {
+      "phase": "confirmation",
+      "pair": 3,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 14791046,
+      "rps": 2957926.18,
+      "p50_us": 698.0,
+      "p99_us": 1143.0,
+      "client_cpu_seconds": 5.022635,
+      "server_cpu_seconds": 4.11,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "confirmation",
+      "pair": 3,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 12366296,
+      "rps": 2471381.1169222267,
+      "p50_us": 793.514,
+      "p99_us": 1388.2849999999999,
+      "client_cpu_seconds": 4.364517,
+      "server_cpu_seconds": 4.68
+    },
+    {
+      "phase": "confirmation",
+      "pair": 3,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 26839411,
+      "rps": 5367601.25,
+      "p50_us": 360.0,
+      "p99_us": 752.0,
+      "client_cpu_seconds": 10.021641,
+      "server_cpu_seconds": 7.71,
+      "forwarded_packets": 866088,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "confirmation",
+      "pair": 3,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 24558084,
+      "rps": 4909632.585737445,
+      "p50_us": 383.947,
+      "p99_us": 869.7689999999999,
+      "client_cpu_seconds": 9.348467999999999,
+      "server_cpu_seconds": 9.39
+    },
+    {
+      "phase": "dense",
+      "pair": 1,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 14963412,
+      "rps": 2992386.23,
+      "p50_us": 694.0,
+      "p99_us": 1227.0,
+      "client_cpu_seconds": 5.0240350000000005,
+      "server_cpu_seconds": 3.97,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense",
+      "pair": 1,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 11609756,
+      "rps": 2320279.0866996674,
+      "p50_us": 818.555,
+      "p99_us": 1905.106,
+      "client_cpu_seconds": 4.253035000000001,
+      "server_cpu_seconds": 4.62
+    },
+    {
+      "phase": "dense",
+      "pair": 1,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 27341437,
+      "rps": 5467871.45,
+      "p50_us": 366.0,
+      "p99_us": 704.0,
+      "client_cpu_seconds": 10.035288999999999,
+      "server_cpu_seconds": 7.64,
+      "forwarded_packets": 837621,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense",
+      "pair": 1,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 25043424,
+      "rps": 5002917.646659473,
+      "p50_us": 383.837,
+      "p99_us": 682.473,
+      "client_cpu_seconds": 9.389355,
+      "server_cpu_seconds": 9.51
+    },
+    {
+      "phase": "dense",
+      "pair": 1,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 14175540,
+      "rps": 2834882.39,
+      "p50_us": 695.0,
+      "p99_us": 1768.0,
+      "client_cpu_seconds": 5.017795,
+      "server_cpu_seconds": 3.99,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense",
+      "pair": 1,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 12357088,
+      "rps": 2469580.6676173224,
+      "p50_us": 796.7239999999999,
+      "p99_us": 1081.079,
+      "client_cpu_seconds": 4.282056999999999,
+      "server_cpu_seconds": 4.67
+    },
+    {
+      "phase": "dense",
+      "pair": 1,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 28690108,
+      "rps": 5737640.94,
+      "p50_us": 352.0,
+      "p99_us": 565.0,
+      "client_cpu_seconds": 10.031533,
+      "server_cpu_seconds": 7.91,
+      "forwarded_packets": 905895,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense",
+      "pair": 1,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 28203772,
+      "rps": 5637297.336428111,
+      "p50_us": 327.115,
+      "p99_us": 657.761,
+      "client_cpu_seconds": 10.020545,
+      "server_cpu_seconds": 8.92
+    },
+    {
+      "phase": "dense",
+      "pair": 2,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 16461028,
+      "rps": 3291932.42,
+      "p50_us": 656.0,
+      "p99_us": 819.0,
+      "client_cpu_seconds": 5.020715999999999,
+      "server_cpu_seconds": 4.0,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense",
+      "pair": 2,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 12719776,
+      "rps": 2541851.8140652683,
+      "p50_us": 772.1750000000001,
+      "p99_us": 1170.372,
+      "client_cpu_seconds": 4.288695,
+      "server_cpu_seconds": 4.7
+    },
+    {
+      "phase": "dense",
+      "pair": 2,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 29565948,
+      "rps": 5912770.7,
+      "p50_us": 335.0,
+      "p99_us": 556.0,
+      "client_cpu_seconds": 10.027675,
+      "server_cpu_seconds": 7.82,
+      "forwarded_packets": 918263,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense",
+      "pair": 2,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 28063364,
+      "rps": 5609635.17694205,
+      "p50_us": 348.606,
+      "p99_us": 616.5609999999999,
+      "client_cpu_seconds": 9.644328,
+      "server_cpu_seconds": 9.45
+    },
+    {
+      "phase": "dense",
+      "pair": 2,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 15765349,
+      "rps": 3152794.07,
+      "p50_us": 683.0,
+      "p99_us": 869.0,
+      "client_cpu_seconds": 5.001793999999999,
+      "server_cpu_seconds": 3.98,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense",
+      "pair": 2,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 12497368,
+      "rps": 2497480.509155985,
+      "p50_us": 786.034,
+      "p99_us": 1156.8220000000001,
+      "client_cpu_seconds": 4.287205999999999,
+      "server_cpu_seconds": 4.67
+    },
+    {
+      "phase": "dense",
+      "pair": 2,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 29175797,
+      "rps": 5834754.29,
+      "p50_us": 346.0,
+      "p99_us": 539.0,
+      "client_cpu_seconds": 10.029601,
+      "server_cpu_seconds": 7.72,
+      "forwarded_packets": 924566,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense",
+      "pair": 2,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 21548136,
+      "rps": 4307655.886575095,
+      "p50_us": 400.21700000000004,
+      "p99_us": 2172.559,
+      "client_cpu_seconds": 8.957313000000001,
+      "server_cpu_seconds": 8.93
+    },
+    {
+      "phase": "dense",
+      "pair": 3,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 16341911,
+      "rps": 3267966.12,
+      "p50_us": 659.0,
+      "p99_us": 846.0,
+      "client_cpu_seconds": 5.0186209999999996,
+      "server_cpu_seconds": 3.97,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense",
+      "pair": 3,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 11818236,
+      "rps": 2361939.1372591727,
+      "p50_us": 789.354,
+      "p99_us": 2624.3579999999997,
+      "client_cpu_seconds": 4.323754999999999,
+      "server_cpu_seconds": 4.55
+    },
+    {
+      "phase": "dense",
+      "pair": 3,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 27701564,
+      "rps": 5539792.85,
+      "p50_us": 350.0,
+      "p99_us": 610.0,
+      "client_cpu_seconds": 10.032653999999999,
+      "server_cpu_seconds": 8.1,
+      "forwarded_packets": 861515,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense",
+      "pair": 3,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 24914636,
+      "rps": 4980241.054196863,
+      "p50_us": 395.387,
+      "p99_us": 542.389,
+      "client_cpu_seconds": 9.116813,
+      "server_cpu_seconds": 9.53
+    },
+    {
+      "phase": "dense",
+      "pair": 3,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 16009445,
+      "rps": 3201510.9,
+      "p50_us": 682.0,
+      "p99_us": 816.0,
+      "client_cpu_seconds": 5.019977,
+      "server_cpu_seconds": 4.07,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense",
+      "pair": 3,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 12606204,
+      "rps": 2519445.7427777397,
+      "p50_us": 780.5139999999999,
+      "p99_us": 1053.4889999999998,
+      "client_cpu_seconds": 4.309613,
+      "server_cpu_seconds": 4.69
+    },
+    {
+      "phase": "dense",
+      "pair": 3,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 28841591,
+      "rps": 5767917.24,
+      "p50_us": 340.0,
+      "p99_us": 575.0,
+      "client_cpu_seconds": 10.032437999999999,
+      "server_cpu_seconds": 7.95,
+      "forwarded_packets": 875065,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense",
+      "pair": 3,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 24310076,
+      "rps": 4858674.996011407,
+      "p50_us": 400.367,
+      "p99_us": 654.6120000000001,
+      "client_cpu_seconds": 8.971703,
+      "server_cpu_seconds": 9.53
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 1,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 16337513,
+      "rps": 3267187.38,
+      "p50_us": 660.0,
+      "p99_us": 859.0,
+      "client_cpu_seconds": 5.022029999999999,
+      "server_cpu_seconds": 4.0,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 1,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 13087132,
+      "rps": 2615624.4722373304,
+      "p50_us": 751.843,
+      "p99_us": 1059.9489999999998,
+      "client_cpu_seconds": 4.260228,
+      "server_cpu_seconds": 4.67
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 1,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 30108181,
+      "rps": 6021309.25,
+      "p50_us": 326.0,
+      "p99_us": 553.0,
+      "client_cpu_seconds": 10.026192999999997,
+      "server_cpu_seconds": 8.19,
+      "forwarded_packets": 925549,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 1,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 25735864,
+      "rps": 5144794.418133236,
+      "p50_us": 384.79699999999997,
+      "p99_us": 529.822,
+      "client_cpu_seconds": 9.014582,
+      "server_cpu_seconds": 9.55
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 1,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 16391099,
+      "rps": 3277972.04,
+      "p50_us": 659.0,
+      "p99_us": 832.0,
+      "client_cpu_seconds": 5.01852,
+      "server_cpu_seconds": 4.13,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 1,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 12913148,
+      "rps": 2580845.300083137,
+      "p50_us": 759.2439999999999,
+      "p99_us": 1058.23,
+      "client_cpu_seconds": 4.268334,
+      "server_cpu_seconds": 4.68
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 1,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 30083315,
+      "rps": 6016316.35,
+      "p50_us": 330.0,
+      "p99_us": 533.0,
+      "client_cpu_seconds": 10.035497000000001,
+      "server_cpu_seconds": 8.11,
+      "forwarded_packets": 959352,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 1,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 25721280,
+      "rps": 5141316.387574818,
+      "p50_us": 383.797,
+      "p99_us": 510.914,
+      "client_cpu_seconds": 9.005652,
+      "server_cpu_seconds": 9.51
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 2,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 16320991,
+      "rps": 3263862.62,
+      "p50_us": 660.0,
+      "p99_us": 841.0,
+      "client_cpu_seconds": 5.019976,
+      "server_cpu_seconds": 4.02,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 2,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 12922200,
+      "rps": 2582585.906826668,
+      "p50_us": 761.1239999999999,
+      "p99_us": 1030.808,
+      "client_cpu_seconds": 4.285773,
+      "server_cpu_seconds": 4.68
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 2,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 29912414,
+      "rps": 5982122.36,
+      "p50_us": 336.0,
+      "p99_us": 539.0,
+      "client_cpu_seconds": 10.025832,
+      "server_cpu_seconds": 7.74,
+      "forwarded_packets": 956014,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 2,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 30277412,
+      "rps": 6051365.983705322,
+      "p50_us": 316.75600000000003,
+      "p99_us": 621.742,
+      "client_cpu_seconds": 10.177374,
+      "server_cpu_seconds": 9.0
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 2,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 16067196,
+      "rps": 3213051.84,
+      "p50_us": 670.0,
+      "p99_us": 879.0,
+      "client_cpu_seconds": 5.01665,
+      "server_cpu_seconds": 4.01,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 2,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 12802496,
+      "rps": 2558667.566564338,
+      "p50_us": 769.67,
+      "p99_us": 1020.958,
+      "client_cpu_seconds": 4.275249,
+      "server_cpu_seconds": 4.67
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 2,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 29851582,
+      "rps": 5969890.73,
+      "p50_us": 334.0,
+      "p99_us": 542.0,
+      "client_cpu_seconds": 10.028049,
+      "server_cpu_seconds": 7.8,
+      "forwarded_packets": 934992,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 2,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 28591244,
+      "rps": 5715325.460178917,
+      "p50_us": 324.995,
+      "p99_us": 647.5110000000001,
+      "client_cpu_seconds": 9.943079999999998,
+      "server_cpu_seconds": 8.89
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 3,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 16596942,
+      "rps": 3318973.4,
+      "p50_us": 654.0,
+      "p99_us": 791.0,
+      "client_cpu_seconds": 5.007524,
+      "server_cpu_seconds": 3.99,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 3,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 12996248,
+      "rps": 2597340.9559462913,
+      "p50_us": 755.913,
+      "p99_us": 1075.819,
+      "client_cpu_seconds": 4.259566,
+      "server_cpu_seconds": 4.7
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 3,
+      "variant": "baseline",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 30078963,
+      "rps": 6015436.64,
+      "p50_us": 337.0,
+      "p99_us": 539.0,
+      "client_cpu_seconds": 10.034203,
+      "server_cpu_seconds": 7.8,
+      "forwarded_packets": 945389,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 3,
+      "variant": "baseline",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 25075392,
+      "rps": 5012101.056597249,
+      "p50_us": 391.09700000000004,
+      "p99_us": 558.77,
+      "client_cpu_seconds": 9.067049,
+      "server_cpu_seconds": 9.53
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 3,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 1,
+      "samples": 16557039,
+      "rps": 3311144.14,
+      "p50_us": 656.0,
+      "p99_us": 816.0,
+      "client_cpu_seconds": 5.019023,
+      "server_cpu_seconds": 3.98,
+      "forwarded_packets": 0,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 3,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 1,
+      "samples": 13025300,
+      "rps": 2603203.2470616107,
+      "p50_us": 756.924,
+      "p99_us": 976.7280000000001,
+      "client_cpu_seconds": 4.2643439999999995,
+      "server_cpu_seconds": 4.67
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 3,
+      "variant": "candidate",
+      "tool": "xdp",
+      "threads": 2,
+      "samples": 30061537,
+      "rps": 6011961.48,
+      "p50_us": 333.0,
+      "p99_us": 521.0,
+      "client_cpu_seconds": 10.006915999999999,
+      "server_cpu_seconds": 7.8,
+      "forwarded_packets": 948032,
+      "dispatch_drops": 0
+    },
+    {
+      "phase": "dense-confirmation",
+      "pair": 3,
+      "variant": "candidate",
+      "tool": "shb",
+      "threads": 2,
+      "samples": 27171636,
+      "rps": 5431473.471249364,
+      "p50_us": 367.74699999999996,
+      "p99_us": 535.06,
+      "client_cpu_seconds": 9.302716,
+      "server_cpu_seconds": 9.56
+    }
+  ],
+  "counts": {
+    "trials": 192,
+    "measured": 96,
+    "latency_samples": {
+      "xdp": 1213137562,
+      "shb": 1079992288
+    },
+    "errors": 0,
+    "dispatch_drops": 0
+  },
+  "qualification": {
+    "native_probe_trials": 16,
+    "proved_connection_lifetimes": 512,
+    "latency_samples": {
+      "xdp": 30598372,
+      "shb": 27956228
+    },
+    "errors": 0,
+    "dispatch_drops": 0,
+    "fixture_ci": "https://github.com/hatoo/hfast/actions/runs/45586827952",
+    "independent_cases_per_environment": 12
+  },
+  "raw_evidence": "xdp-http/optimization-results/c451-h2-drain-peer-20261125/ and xdp-http/benchmark-results/c451-h2-*"
+}

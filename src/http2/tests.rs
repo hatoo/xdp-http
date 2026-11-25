@@ -181,6 +181,136 @@ fn sparse_goaway_and_stream_id_exhaustion_preserve_accounting() {
 }
 
 #[test]
+fn drained_sparse_windows_preserve_samples_and_errors_on_later_requests() {
+    let block = hpack::encode_request("GET", "http", "host", "/", &[], 0);
+    // Exercise all ways a final sparse entry can leave a still-usable table.
+    for finish in 0..4 {
+        let mut t = Test::new(32);
+        let mut first = 3;
+        for round in 0..4 {
+            t.now += Duration::from_millis(1);
+            for id in (first..first + 62).step_by(2).rev() {
+                t.feed(&frame(1, 5, id, &[0x88])).unwrap();
+            }
+            assert_eq!(t.c.active(), 1);
+            if round != 3 {
+                first = t.c.next;
+                t.c.start(&block, 32, t.now, &mut t.stats);
+                t.clear();
+            }
+        }
+        assert_eq!(
+            (t.stats.started, t.stats.completed, t.hist.len()),
+            (125, 124, 124)
+        );
+        match finish {
+            0 => t.feed(&frame(1, 5, 1, &[0x88])).unwrap(),
+            1 => t.feed(&frame(3, 0, 1, &7u32.to_be_bytes())).unwrap(),
+            2 => {
+                t.now += Duration::from_secs(1);
+                t.c.expire(t.now, Duration::from_secs(1), &mut t.stats);
+            }
+            _ => t.c.fail(&mut t.stats),
+        }
+        assert_eq!(t.c.active(), 0);
+        assert_eq!(t.stats.errors, u64::from(finish != 0));
+        assert_eq!(t.stats.timeouts, u64::from(finish == 2));
+        t.clear();
+        // A late response/reset cannot complete the retired request again.
+        t.feed(&frame(1, 5, 1, &[0x88])).unwrap();
+        t.feed(&frame(3, 0, 1, &7u32.to_be_bytes())).unwrap();
+        for round in 0..16 {
+            let first = t.c.next;
+            let completed = t.stats.completed;
+            let errors = t.stats.errors;
+            let timeouts = t.stats.timeouts;
+            t.c.start(&block, 32, t.now, &mut t.stats);
+            t.clear();
+            t.now += Duration::from_millis(1);
+            for offset in (0..32).rev() {
+                let id = first + 2 * offset;
+                match offset {
+                    0 => t.feed(&frame(3, 0, id, &7u32.to_be_bytes())).unwrap(),
+                    1 => {
+                        // Content-length without the complete body is an error.
+                        t.feed(&frame(1, 5, id, b"\x88\x0f\x0d\x0213")).unwrap();
+                    }
+                    31 => {} // expired below; contributes no latency sample
+                    _ => {
+                        t.feed(&frame(1, 4, id, b"\x88\x0f\x0d\x0213")).unwrap();
+                        t.feed(&frame(0, 0, id, b"hello")).unwrap();
+                        let before = t.hist.len();
+                        let body = frame(0, 1, id, b" world!!");
+                        let cut = 1 + round % (body.len() - 1);
+                        t.feed(&body[..cut]).unwrap();
+                        assert_eq!(t.hist.len(), before);
+                        t.feed(&body[cut..]).unwrap();
+                        assert_eq!(t.hist.len(), before + 1);
+                        t.feed(&body).unwrap();
+                        assert_eq!(t.hist.len(), before + 1);
+                    }
+                }
+            }
+            assert_eq!(t.c.active(), 1);
+            assert_eq!(t.stats.completed, completed + 29);
+            assert_eq!(t.stats.errors, errors + 2);
+            t.now += Duration::from_secs(1);
+            t.c.expire(t.now, Duration::from_secs(1), &mut t.stats);
+            assert_eq!(t.stats.timeouts, timeouts + 1);
+            assert_eq!(t.stats.errors, errors + 3);
+            assert_eq!(t.c.active(), 0);
+            assert_eq!(t.hist.len(), t.stats.completed);
+            assert_eq!(t.stats.statuses[2], t.stats.completed);
+            assert_eq!(t.stats.started, t.stats.completed + t.stats.errors);
+            t.clear();
+        }
+        assert_eq!(t.hist.min(), 1000);
+        assert_eq!(t.hist.max(), if finish == 0 { 4001 } else { 1000 });
+        let before = (t.stats.completed, t.stats.errors, t.hist.len());
+        t.c.fail(&mut t.stats);
+        assert_eq!((t.stats.completed, t.stats.errors, t.hist.len()), before);
+    }
+}
+
+#[test]
+fn recovered_windows_keep_goaway_and_id_exhaustion_terminal() {
+    let mut t = Test::new(2);
+    let block = hpack::encode_request("GET", "http", "host", "/", &[], 0);
+    for _ in 0..5 {
+        let newest = t.c.next - 2;
+        t.feed(&frame(1, 5, newest, &[0x88])).unwrap();
+        t.c.start(&block, 2, t.now, &mut t.stats);
+        t.clear();
+    }
+    let newest = t.c.next - 2;
+    t.feed(&frame(1, 5, newest, &[0x88])).unwrap();
+    t.feed(&frame(1, 5, 1, &[0x88])).unwrap();
+    assert_eq!(t.c.active(), 0);
+    assert_eq!(t.stats.completed, 7);
+    t.c.next = 0x7fff_fffb;
+    t.c.start(&block, 32, t.now, &mut t.stats);
+    assert!(t.c.retired());
+    assert_eq!(t.c.active(), 3);
+    t.clear();
+    t.feed(&frame(7, 0, 0, &[0x7f, 0xff, 0xff, 0xfd, 0, 0, 0, 0]))
+        .unwrap();
+    t.feed(&frame(1, 5, 0x7fff_ffff, &[0x88])).unwrap();
+    t.feed(&frame(1, 5, 0x7fff_fffd, &[0x88])).unwrap();
+    t.feed(&frame(1, 5, 0x7fff_fffb, &[0x88])).unwrap();
+    t.c.start(&block, 32, t.now, &mut t.stats);
+    assert_eq!(
+        (
+            t.stats.started,
+            t.stats.completed,
+            t.stats.errors,
+            t.c.active()
+        ),
+        (10, 9, 1, 0)
+    );
+    assert_eq!(t.hist.len(), 9);
+}
+
+#[test]
 fn request_header_fragments_preserve_table_update_and_end_flags() {
     for update in [None, Some(0)] {
         let mut t = Test::new(0);
