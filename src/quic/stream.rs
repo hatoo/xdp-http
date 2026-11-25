@@ -18,6 +18,10 @@ mod send_buffer_tests;
 #[path = "receive_limit_tests.rs"]
 mod receive_limit_tests;
 
+#[cfg(test)]
+#[path = "receive_prefix_tests.rs"]
+mod receive_prefix_tests;
+
 /// How much buffer a pooled stream keeps hold of. Requests are tens of bytes
 /// and most responses are small, so this covers the common case; a stream that
 /// carried a large body gives the rest back rather than keeping it for a
@@ -538,12 +542,20 @@ impl RecvStream {
 
     /// Move anything that has become contiguous out of `pending`
     fn drain_pending(&mut self) {
-        while let Some((offset, _)) = self.pending.first() {
-            let head = self.read_offset + self.ready.len() as u64;
+        let mut head = self.read_offset + self.ready.len() as u64;
+        let mut count = 0;
+        for (offset, data) in &self.pending {
             if *offset > head {
                 break;
             }
-            let (offset, data) = self.pending.remove(0);
+            head = head.max(*offset + data.len() as u64);
+            count += 1;
+        }
+        // Discover the prefix before borrowing Drain: retire it with one tail
+        // shift, while still releasing each payload immediately after copying.
+        // Removing the first entry each time shifts a wide prefix quadratically.
+        for (offset, data) in self.pending.drain(..count) {
+            let head = self.read_offset + self.ready.len() as u64;
             let skip = (head - offset) as usize;
             if skip < data.len() {
                 self.ready.extend_from_slice(&data[skip..]);
