@@ -258,19 +258,23 @@ fn run(args: Args) -> Result<()> {
         &stopped,
         |worker, epoch, completion| worker.run(&args, &request, &stopped, epoch, completion),
     )?;
+    write_report(&mut std::io::stdout().lock(), &reports)
+}
+
+fn write_report(output: &mut impl std::io::Write, reports: &[Report]) -> Result<()> {
     let mut stats = Stats::default();
     let mut histogram = Histogram::<u64>::new(3)?;
     let mut total = 0.0_f64;
     let mut forwarded = 0;
     let mut dropped = 0;
-    for (id, report) in reports.into_iter().enumerate() {
-        eprintln!(
-            "worker {id}: completed={} errors={} connect_errors={}",
-            report.stats.completed, report.stats.errors, report.stats.connect_errors
-        );
-        println!(
-            "worker_{id}_started: {}\nworker_{id}_completed: {}",
-            report.stats.started, report.stats.completed
+    // Validate each worker before merging: missing and extra samples in different
+    // workers must not cancel out. Do this before emitting a usable report.
+    for (id, report) in reports.iter().enumerate() {
+        ensure!(
+            report.histogram.len() == report.stats.completed,
+            "worker {id}: latency samples {} do not match completed responses {}",
+            report.histogram.len(),
+            report.stats.completed
         );
         stats.merge(&report.stats);
         histogram.add(&report.histogram)?;
@@ -278,11 +282,32 @@ fn run(args: Args) -> Result<()> {
         forwarded += report.forwarded;
         dropped += report.dropped;
     }
-    println!(
-        "threads: {}\nforwarded_packets: {forwarded}\ndispatch_drops: {dropped}",
-        args.threads
+    ensure!(
+        histogram.len() == stats.completed,
+        "merged latency samples {} do not match completed responses {}",
+        histogram.len(),
+        stats.completed
     );
-    println!(
+    for (id, report) in reports.iter().enumerate() {
+        eprintln!(
+            "worker {id}: completed={} errors={} connect_errors={}",
+            report.stats.completed, report.stats.errors, report.stats.connect_errors
+        );
+        writeln!(
+            output,
+            "worker_{id}_started: {}\nworker_{id}_completed: {}\nworker_{id}_latency_samples: {}",
+            report.stats.started,
+            report.stats.completed,
+            report.histogram.len()
+        )?;
+    }
+    writeln!(
+        output,
+        "threads: {}\nforwarded_packets: {forwarded}\ndispatch_drops: {dropped}",
+        reports.len()
+    )?;
+    writeln!(
+        output,
         "elapsed_seconds: {total:.3}\nstarted: {}\ncompleted: {}\nrequest_errors: {}\nconnect_errors: {}\ntimeouts: {}\nresponse_bytes: {}\nrps: {:.2}",
         stats.started,
         stats.completed,
@@ -291,25 +316,31 @@ fn run(args: Args) -> Result<()> {
         stats.timeouts,
         stats.bytes,
         stats.completed as f64 / total
-    );
-    println!(
+    )?;
+    writeln!(
+        output,
         "status_2xx: {}\nstatus_3xx: {}\nstatus_4xx: {}\nstatus_5xx: {}",
         stats.statuses[2], stats.statuses[3], stats.statuses[4], stats.statuses[5]
-    );
-    println!(
-        "latency_us: mean={:.1} p50={} p95={} p99={} max={}",
+    )?;
+    writeln!(
+        output,
+        "latency_samples: {}\nlatency_us: mean={:.1} p50={} p95={} p99={} max={}",
+        histogram.len(),
         histogram.mean(),
         histogram.value_at_quantile(0.50),
         histogram.value_at_quantile(0.95),
         histogram.value_at_quantile(0.99),
         histogram.max()
-    );
+    )?;
     ensure!(
         stats.completed > 0,
         "no HTTP responses completed; check queue steering, routing, ARP, and target"
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod report_tests;
 
 fn connection_count(total: u16, workers: u16, id: usize) -> usize {
     (total / workers) as usize + usize::from(id < (total % workers) as usize)
