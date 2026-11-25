@@ -185,7 +185,7 @@ class SocketFixtureTests(unittest.TestCase):
                         self.assertIsNone(peer.poll())
                         self.assertLess(time.monotonic(), deadline)
                         time.sleep(.01)
-                    for name in ('ordinary', 'header-limit'):
+                    for name in ('ordinary', 'timeout-partial', 'header-limit'):
                         with socket.create_connection(('127.0.0.1', int(ready.read_text())), timeout=5) as client:
                             client.sendall(f'GET /{name} HTTP/1.1\r\nHost: fixture\r\n\r\n'.encode())
                             first = CASES[name].parts[0]
@@ -205,12 +205,19 @@ class SocketFixtureTests(unittest.TestCase):
                         peer.wait()
                         raise
             self.assertEqual(peer.returncode, 0, (root / 'peer.log').read_text())
+            self.assertNotIn('Traceback', (root / 'peer.log').read_text())
+            self.assertNotIn('never retrieved', (root / 'peer.log').read_text())
             rows = {row['path']: row for row in map(json.loads, events.read_text().splitlines())}
-            self.assertEqual(set(rows), {'/ordinary', '/header-limit'})
+            self.assertEqual(set(rows), {'/ordinary', '/timeout-partial', '/header-limit'})
             final = rows['/ordinary']
             self.assertIsNone(final['error'], final)
             self.assertEqual(final['sent'], len(CASES['ordinary'].wire))
             self.assertLessEqual(final['acknowledged'], final['sent'])
+            stalled = rows['/timeout-partial']
+            self.assertIsNone(stalled['error'], stalled)
+            self.assertEqual(stalled['sent'], len(CASES['timeout-partial'].wire))
+            self.assertEqual(stalled['acknowledged'], stalled['sent'])
+            self.assertTrue(stalled['close_reset'])
             early = rows['/header-limit']
             self.assertIsNotNone(early['error'])
             self.assertLess(early['sent'], len(CASES['header-limit'].wire))

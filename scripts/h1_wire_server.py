@@ -158,6 +158,14 @@ async def serve(host, port, ready, events, hold=HOLD_SECONDS):
         finally:
             writer.close()
             sock.close()
+            # A reset also completes StreamReaderProtocol's close future with
+            # an error. Retrieve it even when reader.read already observed the
+            # same expected reset, so shutdown cannot leave an orphan exception.
+            row['close_reset'] = False
+            try:
+                await writer.wait_closed()
+            except ConnectionResetError:
+                row['close_reset'] = True
             with events.open('a') as log:
                 log.write(json.dumps(row, sort_keys=True) + '\n')
             tasks.remove(task)
