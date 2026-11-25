@@ -10,7 +10,7 @@ use xsk_rs::{
     config::{BindFlags, SocketConfig, UmemConfig, XdpFlags},
 };
 
-const BATCH: usize = 64;
+use crate::dispatch::BATCH;
 const FRAMES: usize = 4096;
 
 pub struct XdpDevice {
@@ -109,14 +109,9 @@ impl XdpDevice {
             }
         }
         // Bound each turn so channel traffic cannot starve ring recycling.
-        if let Some(dispatch) = &self.dispatch {
-            for _ in self.packets.len()..BATCH {
-                if let Some(packet) = dispatch.receive() {
-                    self.packets.push_back(packet);
-                } else {
-                    break;
-                }
-            }
+        if let Some(dispatch) = &mut self.dispatch {
+            dispatch.flush();
+            dispatch.receive(BATCH - self.packets.len(), &mut self.packets);
         }
         // SAFETY: refill contains only never-submitted or consumed RX frames.
         let n = unsafe { self.fill.produce(&self.refill) };
