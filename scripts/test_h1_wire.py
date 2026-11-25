@@ -2,15 +2,18 @@
 import copy
 import hashlib
 import json
+import itertools
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
-from h1_wire_server import CASES, CONNECTIONS, HOLD_SECONDS, LIMIT, large_headers
+from h1_wire_server import CASES, HOLD_SECONDS, LIMIT, acknowledged, large_headers, tcp_progress
 from smoke_h1_wire import audit
 
 
@@ -34,6 +37,8 @@ def evidence(name, workers=2, samples=True):
                    sent=len(case.wire), acknowledged=len(case.wire),
                    wire_sha256=hashlib.sha256(case.wire).hexdigest(),
                    parts=list(map(len, case.parts)), ending=case.ending,
+                   acks=list(itertools.accumulate(map(len, case.parts))), ack_origin=0,
+                   tcp_state=1,
                    hold_seconds=HOLD_SECONDS, request_bytes=100) for i in range(4)]
     return counts, events
 
@@ -129,8 +134,88 @@ class OracleTests(unittest.TestCase):
             self.assertEqual(wire.index(b'\r\n\r\n') + 4, n)
             self.assertEqual(len(wire) - n, 131071)
 
+    def test_rejected_final_fragment_does_not_fake_acknowledgement(self):
+        counts, events = evidence('header-over-limit')
+        for row in events:
+            row['acknowledged'] = row['acks'][-2]
+            row['acks'][-1] = row['acknowledged']
+            row['tcp_state'] = 7
+        audit('header-over-limit', 1, report(counts), events, 2, True)
+        events[0]['acks'][0] -= 1
+        with self.assertRaises(ValueError):
+            audit('header-over-limit', 1, report(counts), events, 2, True)
+
+    def test_final_ack_exception_requires_close_and_exact_client_bytes(self):
+        for name in ('ordinary', 'fragmented', 'malformed'):
+            counts, events = evidence(name)
+            status = int(CASES[name].outcome != 'success')
+            for row in events:
+                row['acknowledged'] -= 1
+                row['acks'][-1] -= 1
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                audit(name, status, report(counts), events, 2, True)
+            for row in events:
+                row['tcp_state'] = 7
+            audit(name, status, report(counts), events, 2, True)
+            counts['response_bytes'] -= 1
+            with self.assertRaises(ValueError):
+                audit(name, status, report(counts), events, 2, True)
+
+    def test_reset_requires_acknowledged_prefix(self):
+        counts, events = evidence('reset-partial')
+        events[0]['acks'][-1] -= 1
+        events[0]['acknowledged'] -= 1
+        with self.assertRaises(ValueError):
+            audit('reset-partial', 1, report(counts), events, 2, True)
+
 
 class SocketFixtureTests(unittest.TestCase):
+    def test_peer_reset_keeps_counter_readable_and_rejects_early_close(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            ready, events = root / 'ready', root / 'events'
+            with (root / 'peer.log').open('w') as log:
+                peer = subprocess.Popen([
+                    sys.executable, str(Path(__file__).with_name('h1_wire_server.py')),
+                    '--host', '127.0.0.1', '--port', '0', '--ready-file', str(ready),
+                    '--events-file', str(events)], stdout=log, stderr=log)
+                try:
+                    deadline = time.monotonic() + 5
+                    while not ready.exists():
+                        self.assertIsNone(peer.poll())
+                        self.assertLess(time.monotonic(), deadline)
+                        time.sleep(.01)
+                    for name in ('ordinary', 'header-limit'):
+                        with socket.create_connection(('127.0.0.1', int(ready.read_text())), timeout=5) as client:
+                            client.sendall(f'GET /{name} HTTP/1.1\r\nHost: fixture\r\n\r\n'.encode())
+                            first = CASES[name].parts[0]
+                            received = b''
+                            while len(received) < len(first):
+                                data = client.recv(len(first) - len(received))
+                                self.assertTrue(data)
+                                received += data
+                            self.assertEqual(received, first)
+                            client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+                finally:
+                    peer.terminate()
+                    try:
+                        peer.wait(timeout=8)
+                    except subprocess.TimeoutExpired:
+                        peer.kill()
+                        peer.wait()
+                        raise
+            self.assertEqual(peer.returncode, 0, (root / 'peer.log').read_text())
+            rows = {row['path']: row for row in map(json.loads, events.read_text().splitlines())}
+            self.assertEqual(set(rows), {'/ordinary', '/header-limit'})
+            final = rows['/ordinary']
+            self.assertIsNone(final['error'], final)
+            self.assertEqual(final['sent'], len(CASES['ordinary'].wire))
+            self.assertLessEqual(final['acknowledged'], final['sent'])
+            early = rows['/header-limit']
+            self.assertIsNotNone(early['error'])
+            self.assertLess(early['sent'], len(CASES['header-limit'].wire))
+            self.assertNotIn('Bad file descriptor', early['error'])
+
     def test_real_tcp_wire_fin_reset_and_ledger(self):
         # Exercise the real stdlib peer, independent of the AF_XDP client. These
         # checks validate fixture behavior and are not native client evidence.
@@ -185,6 +270,42 @@ class SocketFixtureTests(unittest.TestCase):
                 self.assertEqual(row['sent'], len(case.wire))
                 self.assertEqual(row['acknowledged'], len(case.wire))
                 self.assertEqual(row['wire_sha256'], hashlib.sha256(case.wire).hexdigest())
+
+
+class AckCounterTests(unittest.IsolatedAsyncioTestCase):
+    def test_owned_socket_survives_transport_descriptor_close(self):
+        with socket.socket() as original:
+            owned = original.dup()
+        with owned:
+            self.assertEqual(tcp_progress(owned), (7, 0))
+
+    def test_linux_counter_layout_and_short_struct(self):
+        sock = mock.Mock()
+        info = bytearray(128)
+        info[0] = 1
+        struct.pack_into('=Q', info, 120, 123456)
+        sock.getsockopt.return_value = bytes(info)
+        self.assertEqual(tcp_progress(sock), (1, 123456))
+        sock.getsockopt.return_value = bytes(104)
+        with self.assertRaises(ValueError):
+            tcp_progress(sock)
+
+    async def test_reset_does_not_imply_delivery(self):
+        with mock.patch('h1_wire_server.tcp_progress', return_value=(7, 12)):
+            with self.assertRaises(ValueError):
+                await acknowledged(None, 12, 20, time.monotonic() + 1)
+            self.assertEqual(await acknowledged(None, 12, 20, time.monotonic() + 1, True), 0)
+
+    async def test_ack_counter_bounds_and_timeout(self):
+        for count in (11, 33):
+            with mock.patch('h1_wire_server.tcp_progress', return_value=(1, count)):
+                with self.assertRaises(ValueError):
+                    await acknowledged(None, 12, 20, time.monotonic() + 1)
+        with mock.patch('h1_wire_server.tcp_progress', return_value=(1, 12)):
+            with self.assertRaises(TimeoutError):
+                await acknowledged(None, 12, 20, time.monotonic() - 1)
+        with mock.patch('h1_wire_server.tcp_progress', return_value=(1, 32)):
+            self.assertEqual(await acknowledged(None, 12, 20, time.monotonic() + 1), 20)
 
 
 if __name__ == '__main__':

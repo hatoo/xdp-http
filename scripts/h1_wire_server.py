@@ -3,7 +3,6 @@
 import argparse
 import asyncio
 from dataclasses import dataclass
-import fcntl
 import hashlib
 import json
 from pathlib import Path
@@ -66,9 +65,30 @@ CASES = {
 }
 
 
-async def acknowledged(sock, deadline):
-    """SIOCOUTQ includes sent, unacknowledged TCP bytes; no zero-copy assumption."""
-    while struct.unpack('I', fcntl.ioctl(sock.fileno(), 0x5411, struct.pack('I', 0)))[0]:
+def tcp_progress(sock):
+    """Read Linux UAPI tcp_info.tcpi_bytes_acked, never infer ACKs from queue size.
+
+    A reset can discard an output queue without acknowledging its bytes.
+    The 64-bit counter is at offset 120 in Linux's append-only TCP_INFO ABI.
+    """
+    info = sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_INFO, 128)
+    if len(info) < 128:
+        raise ValueError('TCP_INFO lacks tcpi_bytes_acked')
+    return info[0], struct.unpack_from('=Q', info, 120)[0]
+
+
+async def acknowledged(sock, origin, sent, deadline, allow_closed=False):
+    while True:
+        state, total = tcp_progress(sock)
+        count = total - origin
+        if count == sent:
+            return count
+        if count < 0 or count > sent:
+            raise ValueError('TCP acknowledged byte counter outside written payload')
+        if state == 7:  # TCP_CLOSE after a peer RST can discard unacknowledged data.
+            if allow_closed:
+                return count
+            raise ValueError('peer reset before acknowledging the required prefix')
         if time.monotonic() >= deadline:
             raise TimeoutError('peer payload was not acknowledged')
         await asyncio.sleep(.001)
@@ -84,9 +104,11 @@ async def serve(host, port, ready, events, hold=HOLD_SECONDS):
         task = asyncio.current_task()
         tasks.add(task)
         row = dict(peer=list(writer.get_extra_info('peername')), path=None,
-                   request_bytes=0, sent=0, acknowledged=0, parts=[], error=None)
+                   request_bytes=0, sent=0, acknowledged=0, parts=[], acks=[], error=None)
         digest = hashlib.sha256()
-        sock = writer.get_extra_info('socket')
+        # asyncio can close its descriptor as soon as a reset is received.
+        # Keep a separate reference until the final TCP_INFO snapshot is saved.
+        sock = writer.get_extra_info('socket').dup()
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         try:
             request = await asyncio.wait_for(reader.readuntil(b'\r\n\r\n'), 5)
@@ -98,17 +120,26 @@ async def serve(host, port, ready, events, hold=HOLD_SECONDS):
                 raise ValueError('unexpected request')
             case = CASES[path[1:]]
             row['ending'] = case.ending
+            _, origin = tcp_progress(sock)
+            row['ack_origin'] = origin
             await asyncio.sleep(hold)
             row['hold_seconds'] = hold
-            for part in case.parts:
+            for index, part in enumerate(case.parts):
                 writer.write(part)
                 await writer.drain()
                 row['sent'] += len(part)
                 digest.update(part)
-                await acknowledged(sock, time.monotonic() + 2)
-                row['acknowledged'] += len(part)
+                # After consuming the final fragment the client can reject it,
+                # or finish its run, before sending the last ACK. Record the
+                # actual count; the client must still account for every byte.
+                # Intermediate fragments and our pre-reset prefix require ACKs.
+                allow_closed = index == len(case.parts) - 1 and case.ending == 'fin'
+                row['acknowledged'] = await acknowledged(
+                    sock, origin, row['sent'], time.monotonic() + 2, allow_closed)
                 row['parts'].append(len(part))
+                row['acks'].append(row['acknowledged'])
             row['wire_sha256'] = digest.hexdigest()
+            row['tcp_state'] = tcp_progress(sock)[0]
             if case.ending == 'reset':
                 # Deliver a real RST after ACK of the incomplete prefix, not FIN.
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
@@ -126,6 +157,7 @@ async def serve(host, port, ready, events, hold=HOLD_SECONDS):
             row['error'] = f'{type(error).__name__}: {error}'
         finally:
             writer.close()
+            sock.close()
             with events.open('a') as log:
                 log.write(json.dumps(row, sort_keys=True) + '\n')
             tasks.remove(task)
