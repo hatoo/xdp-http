@@ -63,13 +63,26 @@ def audit(name, status, stdout, events, workers, require_samples=False):
     wire_hash = hashlib.sha256(case.wire).hexdigest()
     for event in events:
         if (event['path'] != '/' + name or event['error'] is not None
-                or event['sent'] != len(case.wire) or event['acknowledged'] != len(case.wire)
+                or event['sent'] != len(case.wire)
                 or event['wire_sha256'] != wire_hash
                 or event['parts'] != [len(part) for part in case.parts]
                 or event['ending'] != case.ending
                 or event['hold_seconds'] != HOLD_SECONDS
                 or event['request_bytes'] <= 0):
             raise ValueError(f'invalid peer wire ledger: {event}')
+        cumulative = 0
+        if len(event['acks']) != len(case.parts):
+            raise ValueError('missing fragment ACK ledger')
+        for index, (part, ack) in enumerate(zip(case.parts, event['acks'])):
+            previous = cumulative
+            cumulative += len(part)
+            may_close = (index == len(case.parts) - 1 and case.ending == 'fin'
+                         and event['tcp_state'] == 7)
+            if (type(ack) is not int or not previous <= ack <= cumulative
+                    or (not may_close and ack != cumulative)):
+                raise ValueError('unacknowledged required prefix')
+        if event['acknowledged'] != (event['acks'][-1] if event['acks'] else 0):
+            raise ValueError('inconsistent final ACK count')
     return dict(case=name, workers=workers, status=status, counts=counts,
                 explicit_samples=counts.get('latency_samples'), peer_connections=len(events),
                 wire_sha256=wire_hash, wire_bytes=len(case.wire) * CONNECTIONS)

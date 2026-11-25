@@ -30,8 +30,13 @@ and final drain then produce exactly four requests, independent of throughput.
 Success means four fully framed responses and no errors; negative cases mean
 four errors, zero successes, and exactly the expected timeout class. Every
 worker must participate. Wire bytes must match the report exactly. The peer
-records each write and its TCP acknowledgement before the next fragment or
-reset. Missing/duplicate connections, incomplete byte ledgers, fixture errors,
+records each write and the actual Linux TCP_INFO acknowledged-byte counter.
+Every intermediate fragment and pre-reset prefix must be acknowledged. A
+final fragment may be consumed just before the client exits or rejects the
+response, causing RST before its ACK. Its actual ACK count is retained and the
+client must still report all consumed bytes exactly. A separate socket reference
+keeps the counter readable even after asyncio closes its transport.
+Missing/duplicate connections, incomplete byte ledgers, fixture errors,
 dispatch drops, wrong exit statuses and startup failures fail the gate.
 
 The normal binary does not expose histogram lengths. `--require-samples`
