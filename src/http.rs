@@ -33,6 +33,19 @@ impl Default for Response {
     }
 }
 impl Response {
+    pub fn reset(&mut self) {
+        self.state = State::Headers;
+        // A rejected line can grow the buffer past LIMIT before feed returns.
+        // Retain only storage that a valid response could have needed.
+        if self.buf.capacity() > LIMIT {
+            self.buf = Vec::new();
+        } else {
+            self.buf.clear();
+        }
+        self.trailer_bytes = 0;
+        self.status = 0;
+        self.close = false;
+    }
     pub fn done(&self) -> bool {
         matches!(self.state, State::Done)
     }
@@ -249,5 +262,146 @@ mod tests {
         ] {
             assert!(Response::default().feed(bytes).is_err());
         }
+    }
+
+    fn same_state(actual: &Response, expected: &Response) {
+        assert_eq!(
+            format!("{:?}", actual.state),
+            format!("{:?}", expected.state)
+        );
+        assert_eq!(actual.buf, expected.buf);
+        assert_eq!(actual.trailer_bytes, expected.trailer_bytes);
+        assert_eq!(actual.status, expected.status);
+        assert_eq!(actual.close, expected.close);
+    }
+
+    fn compare_response(actual: &mut Response, bytes: &[u8], split: usize) {
+        let mut expected = Response::default();
+        for part in [&bytes[..split], &bytes[split..]] {
+            let a = actual.feed(part).map_err(|e| e.to_string());
+            let b = expected.feed(part).map_err(|e| e.to_string());
+            assert_eq!(a, b);
+            same_state(actual, &expected);
+            if a.is_err() {
+                return;
+            }
+        }
+        assert_eq!(
+            actual.eof().map_err(|e| e.to_string()),
+            expected.eof().map_err(|e| e.to_string())
+        );
+        same_state(actual, &expected);
+    }
+
+    #[test]
+    fn reused_responses_match_fresh_at_every_split() {
+        let cases: &[&[u8]] = &[
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;ext=x\r\nabc\r\n0\r\nX-T: yes\r\n\r\n",
+            b"HTTP/1.0 200 OK\r\n\r\neof body",
+            b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            b"HTTP/1.1 204 No Content\r\n\r\n",
+            b"HTTP/1.1 304 Not Modified\r\nContent-Length: 100\r\n\r\n",
+            b"HTTP/1.1 503 Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            b"HTTP/1.1 101 Switching Protocols\r\n\r\n",
+            b"HTTP/1.1 999 Invalid\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nTransfer-Encoding: chunked\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nextra",
+            b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nshort",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabX",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\ninvalid\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\ng\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: ",
+        ];
+        for previous in cases {
+            for next in cases {
+                for split in 0..=next.len() {
+                    let mut response = Response::default();
+                    // Include both successful and failed prior lifecycles.
+                    let _ = response.feed(previous);
+                    let _ = response.eof();
+                    response.reset();
+                    same_state(&response, &Response::default());
+                    compare_response(&mut response, next, split);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reset_abandons_every_partial_response_state() {
+        let cases: &[&[u8]] = &[
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello",
+            b"HTTP/1.0 200 OK\r\n\r\neof body",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\nX-T: yes\r\n\r\n",
+            b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n",
+        ];
+        for bytes in cases {
+            for split in 0..=bytes.len() {
+                let mut response = Response::default();
+                response.feed(&bytes[..split]).unwrap();
+                // Socket resets and timeouts abandon a response at any byte.
+                response.reset();
+                same_state(&response, &Response::default());
+                for next in cases {
+                    for byte in *next {
+                        response.feed(&[*byte]).unwrap();
+                    }
+                    response.eof().unwrap();
+                    assert!(response.done());
+                    response.reset();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn reset_retains_bounded_storage_and_releases_oversized_errors() {
+        let bytes = b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n";
+        let mut response = fragmented(bytes);
+        let pointer = response.buf.as_ptr();
+        let capacity = response.buf.capacity();
+        assert!(capacity > 0 && capacity <= LIMIT);
+        for _ in 0..10 {
+            response.reset();
+            assert_eq!(response.buf.as_ptr(), pointer);
+            assert_eq!(response.buf.capacity(), capacity);
+            same_state(&response, &Response::default());
+            response.feed(bytes).unwrap();
+            assert!(response.done());
+        }
+        response.reset();
+        assert!(response.feed(&vec![b'x'; LIMIT + 1]).is_err());
+        assert!(response.buf.capacity() > LIMIT);
+        response.reset();
+        assert_eq!(response.buf.capacity(), 0);
+        same_state(&response, &Response::default());
+        response.feed(bytes).unwrap();
+        assert!(response.done());
+    }
+
+    #[test]
+    fn reset_restores_trailer_budget() {
+        let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n0\r\nX:".to_vec();
+        wire.resize(wire.len() + LIMIT - 6, b'a');
+        wire.extend_from_slice(b"\r\n\r\n");
+        let mut response = Response::default();
+        for _ in 0..3 {
+            response.feed(&wire).unwrap();
+            assert!(response.done());
+            assert_eq!(response.trailer_bytes, LIMIT);
+            assert_eq!(response.buf.capacity(), LIMIT);
+            response.reset();
+            assert_eq!(response.buf.capacity(), LIMIT);
+            same_state(&response, &Response::default());
+        }
+        // Exceed the aggregate budget without exceeding the line size.
+        wire.truncate(wire.len() - 2);
+        wire.extend_from_slice(b"Y:\r\n\r\n");
+        assert!(response.feed(&wire).is_err());
+        response.reset();
+        same_state(&response, &Response::default());
+        compare_response(&mut response, b"HTTP/1.1 204 No Content\r\n\r\n", 12);
     }
 }

@@ -145,7 +145,7 @@ fn reset(c: &mut Connection, socket: &mut tcp::Socket, ports: &mut Ports, elapse
     }
     c.started = None;
     c.sent = 0;
-    c.response = http::Response::default();
+    c.response.reset();
 }
 fn net_time(start: Instant) -> NetInstant {
     NetInstant::from_micros(start.elapsed().as_micros() as i64)
@@ -626,7 +626,7 @@ impl Worker {
                             || !socket.may_recv();
                         c.started = None;
                         c.sent = 0;
-                        c.response = http::Response::default();
+                        c.response.reset();
                         if close {
                             reset(c, socket, &mut ports, elapsed);
                             continue;
