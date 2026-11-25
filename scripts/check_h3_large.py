@@ -68,6 +68,8 @@ def audit_peer(peer, case, requests):
 
 def audit_native(peer, case, status, stdout, workers):
     ledger = audit_peer(peer, case, 8)
+    if len(peer['connections']) != 2 or any(len(c['responses']) != 4 for c in peer['connections']):
+        raise ValueError('expected two connections with four requests each')
     counts = check(stdout)
     if (counts['threads'] != workers or counts['started'] != 8
             or counts['connect_errors'] or counts['dispatch_drops']):

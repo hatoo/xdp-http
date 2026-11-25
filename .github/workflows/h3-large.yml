@@ -48,8 +48,8 @@ jobs:
         run: |
           cargo build --locked --release
           cp target/release/xdp-http ci-results/bin/baseline
-          cargo build --locked --release --manifest-path .ack-candidate/Cargo.toml --target-dir "$PWD/target"
-          cp target/release/xdp-http ci-results/bin/candidate
+          cargo build --locked --release --manifest-path .ack-candidate/Cargo.toml --target-dir "$PWD/target-candidate"
+          cp target-candidate/release/xdp-http ci-results/bin/candidate
           chmod 555 ci-results/bin/baseline ci-results/bin/candidate
           git rev-parse HEAD > ci-results/revision.txt
           git -C .ack-candidate rev-parse HEAD > ci-results/candidate-revision.txt
@@ -69,9 +69,9 @@ jobs:
       - name: Build the evidence-only complete ACK counter
         run: |
           python scripts/ack_flight_probe.py . ci-results/probe-source
-          cargo test --locked --release --manifest-path ci-results/probe-source/Cargo.toml --target-dir "$PWD/target" quic::recovery:: 2>&1 | tee ci-results/probe-tests.log
-          cargo build --locked --release --manifest-path ci-results/probe-source/Cargo.toml --target-dir "$PWD/target"
-          cp target/release/xdp-http ci-results/bin/probe
+          cargo test --locked --release --manifest-path ci-results/probe-source/Cargo.toml --target-dir "$PWD/target-probe" quic::recovery:: 2>&1 | tee ci-results/probe-tests.log
+          cargo build --locked --release --manifest-path ci-results/probe-source/Cargo.toml --target-dir "$PWD/target-probe"
+          cp target-probe/release/xdp-http ci-results/bin/probe
           chmod 555 ci-results/bin/probe
           sha256sum ci-results/bin/probe > ci-results/probe.sha256
       - name: Qualify every ACK cohort without timing claims

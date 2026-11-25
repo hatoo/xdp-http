@@ -14,9 +14,11 @@ def ledger(case='complete', requests=8):
                  fin_offset=wire if case in ('complete', 'truncated') else None,
                  fin_acked=case in ('complete', 'truncated'), reset_sent=case == 'reset',
                  sender_finished=case in ('complete', 'truncated', 'reset')) for i in range(requests)]
+    groups = (rows[:4], rows[4:]) if requests == 8 else (rows,)
     return dict(body=BODY, chunk=16384, buffer_limit=65536, maximum=requests, requests=requests,
-                failures=[], connections=[dict(connection=0, responses=rows,
-                    uni=[dict(stream=i, wire_queued=1, wire_acked=1) for i in (3, 7, 11)])])
+                failures=[], connections=[dict(connection=n, responses=group,
+                    uni=[dict(stream=i, wire_queued=1, wire_acked=1) for i in (3, 7, 11)])
+                    for n, group in enumerate(groups)])
 
 
 def output(case='complete', workers=2):
@@ -88,6 +90,12 @@ class ReceiptTests(unittest.TestCase):
     def test_missing_fin_cannot_count_as_complete(self):
         with self.assertRaises(ValueError):
             audit_native(ledger('no-fin'), 'no-fin', 0, output(), 2)
+
+    def test_connection_concurrency_is_not_just_a_request_total(self):
+        peer = ledger()
+        peer['connections'][0]['responses'].extend(peer['connections'].pop()['responses'])
+        with self.assertRaisesRegex(ValueError, 'two connections'):
+            audit_native(peer, 'complete', 0, output(), 2)
 
     def test_negative_cases_cannot_have_fin_or_omit_reset(self):
         for case in ('no-fin', 'timeout', 'reset'):
