@@ -18,6 +18,10 @@ mod send_buffer_tests;
 #[path = "receive_limit_tests.rs"]
 mod receive_limit_tests;
 
+#[cfg(test)]
+#[path = "receive_pending_tests.rs"]
+mod receive_pending_tests;
+
 /// How much buffer a pooled stream keeps hold of. Requests are tens of bytes
 /// and most responses are small, so this covers the common case; a stream that
 /// carried a large body gives the rest back rather than keeping it for a
@@ -530,8 +534,14 @@ impl RecvStream {
             }
             self.drain_pending();
         } else if !data.is_empty() {
+            // A gap can leave many otherwise ordered fragments pending. Their
+            // offsets are already sorted, so appending a strictly later one
+            // needs no scan. Equal offsets keep the existing sort/tie policy.
+            let needs_sort = self.pending.last().is_some_and(|(last, _)| *last >= offset);
             self.pending.push((offset, data.to_vec()));
-            self.pending.sort_unstable_by_key(|(o, _)| *o);
+            if needs_sort {
+                self.pending.sort_unstable_by_key(|(o, _)| *o);
+            }
         }
         Ok(new)
     }
