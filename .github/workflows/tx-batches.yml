@@ -72,12 +72,14 @@ jobs:
           PYTHON
           )
           sha256sum "$c438_test_bin" > ci-results/test-binary.txt
-          sudo env XDP_HTTP_TEST_INTERFACE=c438tx XDP_HTTP_TEST_PEER=c438peer unshare --net bash -euo pipefail -c '
-            ip link add c438tx type veth peer name c438peer
-            ip link set c438tx up
-            ip link set c438peer up
-            timeout 30s "$1" --exact device::tests::tx_batches_real_tiny_ring_preserves_wire_bytes_and_recycles_once --ignored --nocapture
-          ' _ "$c438_test_bin" 2>&1 | tee ci-results/tiny-ring.log
+          for c438_ring in 8 64; do
+            sudo env XDP_HTTP_TEST_INTERFACE=c438tx XDP_HTTP_TEST_PEER=c438peer XDP_HTTP_TEST_TX_RING="$c438_ring" unshare --net bash -euo pipefail -c '
+              ip link add c438tx type veth peer name c438peer
+              ip link set c438tx up
+              ip link set c438peer up
+              timeout 30s "$1" --exact device::tests::tx_batches_real_tiny_ring_preserves_wire_bytes_and_recycles_once --ignored --nocapture
+            ' _ "$c438_test_bin" 2>&1 | tee -a ci-results/tiny-ring.log
+          done
           sha256sum --check ci-results/test-binary.txt
       - name: Prepare and test separate reporting build
         run: |

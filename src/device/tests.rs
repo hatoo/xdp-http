@@ -196,7 +196,13 @@ fn tx_batches_real_tiny_ring_preserves_wire_bytes_and_recycles_once() {
         0
     );
 
-    for ring_size in [8u32, 64] {
+    let ring_size: u32 = std::env::var("XDP_HTTP_TEST_TX_RING")
+        .expect("run each ring size in a fresh namespace")
+        .parse()
+        .unwrap();
+    assert!(matches!(ring_size, 8 | 64));
+    eprintln!("opening TX ring {ring_size} in its own namespace");
+    {
         let config = UmemConfig::builder()
             .comp_queue_size(ring_size.try_into().unwrap())
             .build()
@@ -329,4 +335,5 @@ fn tx_batches_real_tiny_ring_preserves_wire_bytes_and_recycles_once() {
             assert_eq!(device.dispatch_stats(), (0, 0));
         }
     }
+    eprintln!("verified TX ring {ring_size}: 384 exact wire packets across three reuse rounds");
 }
