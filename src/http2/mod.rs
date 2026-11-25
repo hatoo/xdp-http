@@ -168,23 +168,43 @@ impl Client {
     }
     pub fn feed(
         &mut self,
-        data: &[u8],
+        mut data: &[u8],
         now: Instant,
         stats: &mut Stats,
         hist: &mut Histogram<u64>,
     ) -> Result<()> {
-        // Whole frames are parsed directly from smoltcp's receive buffer.
-        // Copy only a trailing partial frame, or complete an earlier fragment.
-        if self.input.is_empty() {
-            let used = self.parse_frames(data, now, stats, hist)?;
-            self.input.extend_from_slice(&data[used..]);
-            return Ok(());
+        // Finish only the frame retained from the previous receive. The rest
+        // of this receive can still be parsed directly from smoltcp's buffer.
+        if !self.input.is_empty() {
+            let mut input = std::mem::take(&mut self.input);
+            let header = (9 - input.len().min(9)).min(data.len());
+            input.extend_from_slice(&data[..header]);
+            data = &data[header..];
+            if input.len() < 9 {
+                self.input = input;
+                return Ok(());
+            }
+            let len = ((input[0] as usize) << 16) | ((input[1] as usize) << 8) | input[2] as usize;
+            // Keep the same early validation as parse_frames, before retaining
+            // a payload or waiting for an invalid first frame to finish.
+            ensure!(len <= MAX_FRAME, "HTTP/2 frame exceeds advertised limit");
+            ensure!(
+                self.ready || (input[3] == 4 && input[4] & 1 == 0),
+                "server preface must be SETTINGS; is h2c enabled?"
+            );
+            let needed = (len + 9 - input.len()).min(data.len());
+            input.extend_from_slice(&data[..needed]);
+            data = &data[needed..];
+            if input.len() < len + 9 {
+                self.input = input;
+                return Ok(());
+            }
+            self.parse_frames(&input, now, stats, hist)?;
+            input.clear();
+            self.input = input;
         }
-        self.input.extend_from_slice(data);
-        let mut input = std::mem::take(&mut self.input);
-        let used = self.parse_frames(&input, now, stats, hist)?;
-        input.drain(..used);
-        self.input = input;
+        let used = self.parse_frames(data, now, stats, hist)?;
+        self.input.extend_from_slice(&data[used..]);
         Ok(())
     }
     fn parse_frames(

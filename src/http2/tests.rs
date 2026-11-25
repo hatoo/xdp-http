@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "carry_tests.rs"]
+mod carry;
+
 fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
     let mut bytes = vec![
         (payload.len() >> 16) as u8,
