@@ -165,14 +165,15 @@ impl SentPackets {
     /// Move the packets the peer has acknowledged out of flight and into
     /// `acked`, which the caller reuses rather than allocating one a time
     pub fn drain_acked(&mut self, ranges: &[(u64, u64)], acked: &mut Vec<SentPacket>) {
-        let mut i = 0;
-        while i < self.packets.len() {
-            let n = self.packets[i].number;
-            if ranges.iter().any(|&(lo, hi)| n >= lo && n <= hi) {
-                acked.push(self.packets.remove(i));
-            } else {
-                i += 1;
-            }
+        // Compact the retained flight once instead of shifting its suffix
+        // for every acknowledged packet. Extraction preserves flight order
+        // and transfers ownership of each packet's frame buffer unchanged.
+        for packet in self.packets.extract_if(.., |p| {
+            ranges
+                .iter()
+                .any(|&(lo, hi)| p.number >= lo && p.number <= hi)
+        }) {
+            acked.push(packet);
         }
         if let Some(max) = acked.iter().map(|p| p.number).max() {
             self.largest_acked = Some(match self.largest_acked {
@@ -762,3 +763,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod retirement_tests;
