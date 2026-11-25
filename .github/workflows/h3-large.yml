@@ -1,0 +1,89 @@
+name: Finite H3 bodies and ACK flights
+
+on:
+  push:
+  pull_request:
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+permissions:
+  contents: read
+
+jobs:
+  large-h3:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out the deferred compaction candidate without changing this tree
+        uses: actions/checkout@v4
+        with:
+          ref: e0342adb65688383756e71a122c28df960c5e796
+          path: .ack-candidate
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libclang-dev libelf-dev zlib1g-dev iproute2 ethtool python3-venv
+          python -m venv .venv
+          .venv/bin/python -m pip install -r scripts/h3-requirements.txt
+          mkdir -p ci-results/bin
+      - name: Check independent fixture and exact receipt oracles
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          python -m unittest discover -s scripts -p 'test_h3_large.py' -v 2>&1 | tee ci-results/ledger-tests.log
+          .venv/bin/python -m unittest discover -s tests -p 'test_h3_large_server.py' -v 2>&1 | tee ci-results/fixture-tests.log
+          XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" XDP_HTTP_LARGE_OUTPUT="$PWD/ci-results/quinn" \
+            cargo test --locked --release --test h3_large_peer -- --ignored --nocapture 2>&1 | tee ci-results/quinn.log
+          python scripts/check_h3_large.py ci-results/quinn | tee ci-results/quinn-receipts.json
+      - name: Freeze uninstrumented baseline and deferred candidate
+        run: |
+          cargo build --locked --release
+          cp target/release/xdp-http ci-results/bin/baseline
+          cargo build --locked --release --manifest-path .ack-candidate/Cargo.toml --target-dir "$PWD/target"
+          cp target/release/xdp-http ci-results/bin/candidate
+          chmod 555 ci-results/bin/baseline ci-results/bin/candidate
+          git rev-parse HEAD > ci-results/revision.txt
+          git -C .ack-candidate rev-parse HEAD > ci-results/candidate-revision.txt
+          rustc -Vv > ci-results/rustc.txt
+          uname -a > ci-results/kernel.txt
+          lscpu > ci-results/cpu.txt
+          git ls-files 'src/*' Cargo.toml Cargo.lock 'scripts/*' 'tests/*' .github/workflows/h3-large.yml | xargs sha256sum > ci-results/sources.txt
+          git -C .ack-candidate ls-files 'src/*' Cargo.toml Cargo.lock | sed 's|^|.ack-candidate/|' | xargs sha256sum > ci-results/candidate-sources.txt
+          sha256sum ci-results/bin/baseline ci-results/bin/candidate > ci-results/binaries.sha256
+      - name: Native finite body FIN reset timeout and latency ledgers
+        run: |
+          for name in baseline candidate; do
+            sudo .venv/bin/python scripts/smoke_h3_large.py --binary "$PWD/ci-results/bin/$name" \
+              --output "$PWD/ci-results/$name" 2>&1 | tee "ci-results/$name.log"
+          done
+          sha256sum --check ci-results/binaries.sha256
+      - name: Build the evidence-only complete ACK counter
+        run: |
+          python scripts/ack_flight_probe.py . ci-results/probe-source
+          cargo test --locked --release --manifest-path ci-results/probe-source/Cargo.toml --target-dir "$PWD/target" quic::recovery:: 2>&1 | tee ci-results/probe-tests.log
+          cargo build --locked --release --manifest-path ci-results/probe-source/Cargo.toml --target-dir "$PWD/target"
+          cp target/release/xdp-http ci-results/bin/probe
+          chmod 555 ci-results/bin/probe
+          sha256sum ci-results/bin/probe > ci-results/probe.sha256
+      - name: Qualify every ACK cohort without timing claims
+        run: |
+          sudo .venv/bin/python scripts/smoke_h3_large.py --binary "$PWD/ci-results/bin/probe" \
+            --output "$PWD/ci-results/probe" 2>&1 | tee ci-results/probe.log
+          python scripts/check_ack_probe.py ci-results/probe | tee ci-results/ack-exposure.json
+          sha256sum --check ci-results/probe.sha256 ci-results/binaries.sha256
+      - name: Preserve all raw receipts and binary bindings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: h3-large-${{ github.sha }}
+          path: ci-results/
+          if-no-files-found: warn
