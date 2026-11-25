@@ -122,7 +122,7 @@ impl Response {
         self.status = status;
         self.close = response.version == Some(0);
         let mut length = None;
-        let mut transfer = Vec::new();
+        let mut transfer = None;
         for header in response.headers {
             let value = std::str::from_utf8(header.value)?.trim();
             if header.name.eq_ignore_ascii_case("content-length") {
@@ -133,7 +133,9 @@ impl Response {
                 );
                 length = Some(value.parse::<u64>()?);
             } else if header.name.eq_ignore_ascii_case("transfer-encoding") {
-                transfer.extend(value.split(',').map(|v| v.trim().to_ascii_lowercase()));
+                // Only one field containing one chunked coding is supported. Keep
+                // invalid values until after all headers have been validated.
+                transfer = Some(transfer.is_none() && value.eq_ignore_ascii_case("chunked"));
             } else if header.name.eq_ignore_ascii_case("connection") {
                 // Conservatively reconnect for HTTP/1.0 even if keep-alive is advertised.
                 self.close |= value
@@ -143,12 +145,12 @@ impl Response {
         }
         self.state = if status == 204 || status == 304 {
             State::Done
-        } else if !transfer.is_empty() {
+        } else if let Some(chunked) = transfer {
             ensure!(
                 length.is_none(),
                 "ambiguous transfer-encoding and content-length"
             );
-            ensure!(transfer == ["chunked"], "unsupported transfer-encoding");
+            ensure!(chunked, "unsupported transfer-encoding");
             State::ChunkSize
         } else if let Some(n) = length {
             if n == 0 { State::Done } else { State::Fixed(n) }
@@ -249,5 +251,150 @@ mod tests {
         ] {
             assert!(Response::default().feed(bytes).is_err());
         }
+    }
+
+    fn check_splits(bytes: &[u8], error: Option<&str>, status: u16, close: bool) {
+        for split in 0..=bytes.len() {
+            let mut r = Response::default();
+            let result = r
+                .feed(&bytes[..split])
+                .and_then(|()| r.feed(&bytes[split..]));
+            assert_eq!(
+                result.as_ref().err().map(ToString::to_string).as_deref(),
+                error,
+                "split={split}, bytes={bytes:?}"
+            );
+            assert_eq!(r.status, status, "split={split}");
+            assert_eq!(r.close, close, "split={split}");
+            if result.is_ok() {
+                assert!(r.done(), "split={split}");
+                r.eof().unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn transfer_coding_is_one_case_insensitive_token() {
+        for value in ["chunked", "CHuNkEd", "\t chunked \t", "\u{a0}chunked\u{a0}"] {
+            let wire = format!(
+                "HTTP/1.1 200 OK\r\ntRaNsFeR-EnCoDiNg: {value}\r\nConnection: CLOSE\r\n\r\n3;foo=bar\r\nabc\r\n0\r\nX-Trailer: yes\r\n\r\n"
+            );
+            check_splits(wire.as_bytes(), None, 200, true);
+        }
+        for value in [
+            "",
+            " \t",
+            ",",
+            ",chunked",
+            "chunked,",
+            "chunked, chunked",
+            "gzip, chunked",
+            "chunked, gzip",
+            "chunked;foo=bar",
+            "chunk ed",
+            "ch\u{fc}nked",
+            "gzip\r\nTransfer-Encoding: chunked",
+            "chunked\r\nTransfer-Encoding: chunked",
+            "\r\nTransfer-Encoding: chunked",
+            "chunked\r\nTransfer-Encoding:",
+        ] {
+            let wire = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: {value}\r\n\r\n");
+            check_splits(
+                wire.as_bytes(),
+                Some("unsupported transfer-encoding"),
+                200,
+                false,
+            );
+        }
+    }
+
+    #[test]
+    fn transfer_coding_preserves_header_error_precedence() {
+        for (headers, error) in [
+            (
+                "Content-Length: 0\r\nTransfer-Encoding: gzip",
+                "ambiguous transfer-encoding and content-length",
+            ),
+            (
+                "Transfer-Encoding: gzip\r\nContent-Length: 0",
+                "ambiguous transfer-encoding and content-length",
+            ),
+            (
+                "Transfer-Encoding: gzip\r\nContent-Length: bad",
+                "invalid content-length",
+            ),
+            (
+                "Transfer-Encoding: chunked\r\nContent-Length: 0\r\nContent-Length: 0",
+                "duplicate content-length",
+            ),
+        ] {
+            let wire = format!("HTTP/1.1 200 OK\r\n{headers}\r\n\r\n");
+            check_splits(wire.as_bytes(), Some(error), 200, false);
+        }
+        let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nX-Test: ".to_vec();
+        wire.extend_from_slice(b"\xff\r\n\r\n");
+        let error = std::str::from_utf8(&wire[wire.len() - 5..wire.len() - 4])
+            .unwrap_err()
+            .to_string();
+        check_splits(&wire, Some(&error), 200, false);
+    }
+
+    #[test]
+    fn transfer_coding_preserves_no_body_and_informational_handling() {
+        for status in [204, 304] {
+            let wire = format!(
+                "HTTP/1.1 {status} No Body\r\nTransfer-Encoding: gzip, chunked\r\nContent-Length: 9\r\n\r\n"
+            );
+            check_splits(wire.as_bytes(), None, status, false);
+            let wire = format!(
+                "HTTP/1.1 {status} No Body\r\nTransfer-Encoding: gzip\r\nContent-Length: bad\r\n\r\n"
+            );
+            check_splits(
+                wire.as_bytes(),
+                Some("invalid content-length"),
+                status,
+                false,
+            );
+        }
+        check_splits(
+            b"HTTP/1.1 103 Early Hints\r\nTransfer-Encoding: gzip\r\nContent-Length: bad\r\nX-Test: \xff\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: CHUNKED\r\n\r\n0\r\n\r\n",
+            None,
+            200,
+            false,
+        );
+    }
+
+    #[test]
+    fn chunked_completion_requires_the_final_trailer_terminator() {
+        let wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n3;foo=bar\r\nabc\r\n0\r\nX-Trailer: yes\r\n\r\n";
+        for end in 0..wire.len() {
+            let mut r = Response::default();
+            r.feed(&wire[..end]).unwrap();
+            assert!(!r.done(), "end={end}");
+            assert!(r.eof().is_err(), "end={end}");
+        }
+        check_splits(wire, None, 200, false);
+        let mut extra = wire.to_vec();
+        extra.push(b'x');
+        check_splits(&extra, Some("unsolicited bytes after response"), 200, false);
+    }
+
+    #[test]
+    fn comma_heavy_transfer_coding_is_rejected_within_the_header_limit() {
+        let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: ".to_vec();
+        wire.resize(LIMIT - 4, b',');
+        wire.extend_from_slice(b"\r\n\r\n");
+        for fragment in [1, 31, LIMIT] {
+            let mut r = Response::default();
+            let error = wire
+                .chunks(fragment)
+                .try_for_each(|chunk| r.feed(chunk))
+                .unwrap_err();
+            assert_eq!(error.to_string(), "unsupported transfer-encoding");
+            assert!(!r.done());
+        }
+        wire.insert(LIMIT - 4, b',');
+        let error = Response::default().feed(&wire).unwrap_err();
+        assert_eq!(error.to_string(), "HTTP headers/line exceed 32 KiB");
     }
 }
