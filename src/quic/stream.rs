@@ -551,6 +551,9 @@ impl RecvStream {
             head = head.max(*offset + data.len() as u64);
             count += 1;
         }
+        if count == 0 {
+            return;
+        }
         // Discover the prefix before borrowing Drain: retire it with one tail
         // shift, while still releasing each payload immediately after copying.
         // Removing the first entry each time shifts a wide prefix quadratically.
