@@ -1,4 +1,6 @@
 use super::*;
+mod critical;
+mod critical_wire;
 #[test]
 #[ignore = "requires aioquic fixture Python"]
 fn aioquic_interoperability() {
@@ -151,3 +153,5 @@ fn malformed_control_streams_and_push_are_rejected() {
         );
     }
 }
+
+mod disruption;

@@ -108,12 +108,22 @@ impl Client {
                         r.stopped = true;
                     }
                 }
+                Event::Finished { id, .. } if id & 3 == 3 => {
+                    self.uni.entry(id).or_default().closed = true;
+                }
                 Event::Finished { id, reset } => finished.push((id, reset)),
             }
         }
         let mut kinds = std::collections::BTreeSet::new();
         for reader in self.uni.values() {
             if reader.critical() {
+                if reader.closed {
+                    self.quic
+                        .close(proto::H3_CLOSED_CRITICAL_STREAM, b"critical stream closed");
+                    // An unsent application datagram must not hide the close.
+                    self.pending.clear();
+                    bail!("peer closed a critical HTTP/3 stream");
+                }
                 ensure!(
                     kinds.insert(reader.kind()),
                     "duplicate critical HTTP/3 stream"
@@ -140,8 +150,6 @@ impl Client {
                 }
                 self.quic.retire(id, proto::H3_REQUEST_CANCELLED);
                 self.last_progress = now;
-            } else if id & 3 == 3 && self.uni.get(&id).is_some_and(|r| r.critical()) {
-                bail!("peer closed a critical HTTP/3 stream");
             }
         }
         let expired: Vec<_> = self
@@ -335,8 +343,18 @@ pub fn run_worker(
                         logged = true;
                     }
                 }
+                // Best effort: send a queued protocol close before dropping the
+                // UDP socket. Polling the interface drains its TX queue; merely
+                // enqueueing then closing the socket would discard the close.
+                if client.quic.has_pending_close() {
+                    client.pending.clear();
+                    if client.transmit(now).is_ok() && !client.pending.is_empty() {
+                        let _ = socket.send_slice(&client.pending, remote);
+                    }
+                    iface.poll(crate::net_time(epoch), &mut device, &mut sockets);
+                }
                 client.fail(&mut stats);
-                socket.close();
+                sockets.get_mut::<udp::Socket>(c.handle).close();
                 if let Some(port) = c.port.take() {
                     ports.release(port, elapsed);
                 }
