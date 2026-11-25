@@ -7,6 +7,16 @@ if [[ $(readlink /proc/self/ns/net) == $(readlink /proc/1/ns/net) ]]; then
     echo 'Run in a fresh network namespace: sudo unshare --net bash scripts/smoke.sh' >&2
     exit 1
 fi
+# Resolve once before dispatch so every nested protocol/case uses this binary.
+bin=${XDP_HTTP_BIN:-target/release/xdp-http}
+if [[ ! -f $bin || ! -x $bin ]]; then
+    echo "Smoke binary is not an executable file: $bin" >&2
+    exit 1
+fi
+# NUL-delimited output preserves even a filename ending in a newline.
+IFS= read -r -d '' XDP_HTTP_BIN < <(readlink -ez -- "$bin")
+export XDP_HTTP_BIN
+bin=$XDP_HTTP_BIN
 # The default development suite now covers all implemented protocols. Explicit
 # H2/H3 modes remain useful for running a single protocol.
 if [[ $# == 0 && ${XDP_HTTP_H1_ONLY:-0} != 1 && ${XDP_HTTP_H2:-0} != 1 && ${XDP_HTTP_H3:-0} != 1 ]]; then
@@ -63,8 +73,8 @@ case "$path" in
 esac
 threads=${XDP_HTTP_THREADS:-1}
 echo "Testing $path with $threads workers in a fresh network namespace" >&2
-bin=${XDP_HTTP_BIN:-target/release/xdp-http}
-test -x "$bin"
+# Record the actual per-case executable, including direct smoke.sh invocations.
+sha256sum -- "$bin" >&2
 ip link add xdp-client numrxqueues "$threads" numtxqueues "$threads" \
     type veth peer name xdp-server numrxqueues "$threads" numtxqueues "$threads"
 ip link set lo up
