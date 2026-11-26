@@ -89,23 +89,24 @@ impl Dispatch {
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => self.dropped += 1,
         }
     }
-    /// Return locally owned packets, or forward them without blocking the RX ring.
-    pub fn route(&mut self, packet: Vec<u8>) -> Option<Vec<u8>> {
-        match destination(&packet, self.source, self.senders.len()) {
+    /// Classify borrowed RX data, copying only for other workers. Return whether
+    /// the caller should retain the packet locally; no borrowed data escapes.
+    pub fn route(&mut self, packet: &[u8]) -> bool {
+        match destination(packet, self.source, self.senders.len()) {
             Destination::Worker(id) if id != self.id => {
-                self.send(id, packet);
-                None
+                self.send(id, packet.to_vec());
+                false
             }
-            Destination::Drop => None,
+            Destination::Drop => false,
             Destination::All => {
                 for id in 0..self.senders.len() {
                     if id != self.id {
-                        self.send(id, packet.clone());
+                        self.send(id, packet.to_vec());
                     }
                 }
-                Some(packet)
+                true
             }
-            _ => Some(packet),
+            _ => true,
         }
     }
     pub fn receive(&self) -> Option<Vec<u8>> {
@@ -133,7 +134,7 @@ mod tests {
             let owner = (port as usize - FIRST_PORT) % 4;
             let ingress = (owner + 1) % 4;
             let p = tcp(port);
-            assert!(group[ingress].route(p.clone()).is_none());
+            assert!(!group[ingress].route(&p));
             assert_eq!(group[owner].receive(), Some(p));
             assert!(group[owner].receive().is_none());
         }
@@ -146,7 +147,7 @@ mod tests {
             let ingress = (owner + 1) % 4;
             let mut packet = tcp(port);
             packet[23] = 17;
-            assert!(group[ingress].route(packet.clone()).is_none());
+            assert!(!group[ingress].route(&packet));
             assert_eq!(group[owner].receive(), Some(packet));
         }
     }
@@ -156,11 +157,11 @@ mod tests {
         let mut p = vec![0; 42];
         p[12..22].copy_from_slice(&[8, 6, 0, 1, 8, 0, 6, 4, 0, 2]);
         p[38..42].copy_from_slice(&SOURCE.octets());
-        assert_eq!(group[0].route(p.clone()), Some(p.clone()));
+        assert!(group[0].route(&p));
         assert_eq!(group[1].receive(), Some(p.clone()));
         assert_eq!(group[2].receive(), Some(p.clone()));
         p[21] = 1;
-        assert!(group[0].route(p).is_some());
+        assert!(group[0].route(&p));
         assert!(group[1].receive().is_none());
         assert!(group[2].receive().is_none());
     }
@@ -168,7 +169,7 @@ mod tests {
     fn bounded_backpressure_and_invalid_frames() {
         let mut group = Dispatch::group(2, SOURCE);
         for _ in 0..=CAPACITY {
-            group[0].route(tcp(1025));
+            group[0].route(&tcp(1025));
         }
         assert_eq!(group[0].forwarded, CAPACITY as u64);
         assert_eq!(group[0].dropped, 1);
