@@ -499,6 +499,87 @@ fn real_rx_ring_retains_bounded_frames_until_token_release() {
     assert_eq!(device.free_tx.len(), FRAMES / 2);
     assert!(device.pending_tx.is_empty());
     println!("Actual RX service/consume: {sequence} exact packets, warmed counts={counts:?}");
+
+    // Fill the kernel's remaining RX capacity while a borrowed token is live.
+    // Intentionally overflow this isolated fixture's ring: an incorrectly early
+    // refill would let the kernel overwrite the held frame on the next lap.
+    let mut marker = [0x5a; 1514];
+    marker[..6].fill(0xff);
+    marker[6..12].copy_from_slice(&[2, 0, 0, 0, 0, 1]);
+    marker[12..14].copy_from_slice(&0x88b5u16.to_be_bytes());
+    marker[14..22].copy_from_slice(b"hold-rx!");
+    let send = |packet: &[u8]| {
+        // SAFETY: valid socket, packet and address; sendto copies the bytes.
+        let sent = unsafe {
+            libc::sendto(
+                socket.as_raw_fd(),
+                packet.as_ptr().cast(),
+                packet.len(),
+                0,
+                (&address as *const libc::sockaddr_ll).cast(),
+                std::mem::size_of_val(&address) as libc::socklen_t,
+            )
+        };
+        assert_eq!(sent, packet.len() as isize);
+    };
+    send(&marker);
+    let held_address = loop {
+        device.service().unwrap();
+        assert!(std::time::Instant::now() < deadline);
+        let Some((rx, _tx)) = device.receive(Instant::ZERO) else {
+            continue;
+        };
+        if rx.bytes.as_ref() != marker {
+            continue;
+        }
+        let held = rx.frame.unwrap().addr();
+        let before = rx.refill.len();
+        let mut pressure = marker;
+        pressure[14..22].copy_from_slice(b"pressure");
+        pressure[22..].fill(0xcc);
+        for _ in 0..FRAMES {
+            send(&pressure);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        rx.consume(|bytes| assert_eq!(bytes, marker));
+        assert_eq!(device.refill.len(), before + 1);
+        assert_eq!(device.refill.last().unwrap().addr(), held);
+        break held;
+    };
+    let mut pressure_frames = std::collections::BTreeSet::new();
+    // All sends have finished. Every pressure frame was in the kernel while the
+    // marker was borrowed, so it must be a different frame, delivered only once.
+    for _ in 0..FRAMES / BATCH + 4 {
+        device.service().unwrap();
+        loop {
+            let Some((rx, _tx)) = device.receive(Instant::ZERO) else {
+                break;
+            };
+            let frame = rx.frame.unwrap();
+            let before = rx.refill.len();
+            if rx.bytes.len() >= 22 && &rx.bytes[14..22] == b"pressure" {
+                assert_ne!(frame.addr(), held_address);
+                assert!(pressure_frames.insert(frame.addr()));
+                assert!(rx.bytes[22..].iter().all(|&b| b == 0xcc));
+            }
+            if pressure_frames.len() == 1 {
+                let failure = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    rx.consume(|_| panic!("real RX callback failure"));
+                }));
+                assert!(failure.is_err());
+            } else {
+                drop(rx);
+            }
+            assert_eq!(device.refill.len(), before + 1);
+            assert_eq!(device.refill.last().unwrap().addr(), frame.addr());
+        }
+    }
+    assert!(pressure_frames.len() >= BATCH);
+    assert!(pressure_frames.len() < FRAMES / 2);
+    println!(
+        "Held RX frame survived kernel pressure; {} distinct pressure frames returned once, including unused/unwinding tokens",
+        pressure_frames.len()
+    );
 }
 
 #[test]
