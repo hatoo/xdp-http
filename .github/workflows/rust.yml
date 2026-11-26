@@ -46,6 +46,23 @@ jobs:
           rustc -Vv | tee ci-results/rustc.txt
           uname -a | tee ci-results/kernel.txt
           sha256sum target/release/xdp-http | tee ci-results/sha256.txt
+      - name: RX frame ownership and TX completion in fresh namespaces
+        run: |
+          set -euo pipefail
+          cargo test --locked --release --no-run --message-format=json > ci-results/test-build.jsonl
+          test_binary=$(python -c 'import json; print(next(x["executable"] for x in map(json.loads, open("ci-results/test-build.jsonl")) if x.get("reason") == "compiler-artifact" and x.get("executable") and x["profile"]["test"]))')
+          sha256sum "$test_binary" | tee ci-results/test-sha256.txt
+          for test in real_umem_forwarded_copy_preserves_headroom_and_nested_tx real_rx_ring_returns_forwarded_copies_to_origin split_tx_borrows_preserve_exhaustion_and_completion_recycling; do
+            sudo env RX_TEST_BINARY="$test_binary" RX_TEST_NAME="device::tests::$test" unshare --net bash -euo pipefail -c '
+              ulimit -l unlimited
+              ip link set lo up
+              ip link add rx-test type veth peer name rx-peer
+              ip link set rx-test up
+              ip link set rx-peer up
+              XDP_HTTP_TEST_INTERFACE=rx-test XDP_HTTP_TEST_PEER=rx-peer "$RX_TEST_BINARY" "$RX_TEST_NAME" --ignored --exact --nocapture --test-threads=1
+            ' 2>&1 | tee -a ci-results/umem-tests.log
+          done
+          sha256sum --check ci-results/test-sha256.txt
       - name: AF_XDP H1, H2 and H3 in fresh namespaces
         run: |
           set -o pipefail

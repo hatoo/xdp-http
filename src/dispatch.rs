@@ -2,12 +2,65 @@
 //! UMEM and AF_XDP rings are never shared between threads.
 use std::{
     net::Ipv4Addr,
-    sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        mpsc::{Receiver, SyncSender, TrySendError, sync_channel},
+    },
 };
 
 const CAPACITY: usize = 4096;
+const REUSABLE: usize = 64;
+const MAX_REUSABLE_SIZE: usize = 1514;
+const RETURN_BATCH: usize = 16;
+const RETURN_CAPACITY: usize = REUSABLE / RETURN_BATCH;
 pub const FIRST_PORT: usize = 1024;
 pub const PORT_COUNT: usize = 65536 - FIRST_PORT;
+
+// A credit follows a reusable allocation, including while it is in a data
+// channel, an RX token, return staging, a return channel or the origin's pool.
+// Dropping a worker or a full/disconnected return frees both allocation and
+// credit. No allocation can remain retained without a credit.
+#[derive(Debug)]
+struct Origin {
+    id: usize,
+    live: Arc<AtomicUsize>,
+}
+impl Drop for Origin {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Relaxed);
+    }
+}
+
+#[derive(Debug)]
+pub struct Packet {
+    bytes: Vec<u8>,
+    origin: Option<Origin>,
+}
+impl Packet {
+    pub fn local(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            origin: None,
+        }
+    }
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+struct Returns {
+    packets: [Option<Packet>; RETURN_BATCH],
+    len: usize,
+}
+impl Default for Returns {
+    fn default() -> Self {
+        Self {
+            packets: std::array::from_fn(|_| None),
+            len: 0,
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Destination {
@@ -61,8 +114,14 @@ fn destination(packet: &[u8], source: Ipv4Addr, workers: usize) -> Destination {
 pub struct Dispatch {
     id: usize,
     source: Ipv4Addr,
-    senders: Vec<SyncSender<Vec<u8>>>,
-    receiver: Receiver<Vec<u8>>,
+    senders: Vec<SyncSender<Packet>>,
+    receiver: Receiver<Packet>,
+    return_senders: Vec<SyncSender<Returns>>,
+    returned: Receiver<Returns>,
+    returning: Returns,
+    return_to: usize,
+    pool: Vec<Packet>,
+    live: Arc<AtomicUsize>,
     pub forwarded: u64,
     pub dropped: u64,
 }
@@ -70,28 +129,68 @@ impl Dispatch {
     pub fn group(workers: usize, source: Ipv4Addr) -> Vec<Self> {
         let (senders, receivers): (Vec<_>, Vec<_>) =
             (0..workers).map(|_| sync_channel(CAPACITY)).unzip();
+        let (return_senders, returned): (Vec<_>, Vec<_>) =
+            (0..workers).map(|_| sync_channel(RETURN_CAPACITY)).unzip();
         receivers
             .into_iter()
+            .zip(returned)
             .enumerate()
-            .map(|(id, receiver)| Self {
+            .map(|(id, (receiver, returned))| Self {
                 id,
                 source,
                 senders: senders.clone(),
                 receiver,
+                return_senders: return_senders.clone(),
+                returned,
+                returning: Returns::default(),
+                return_to: id,
+                pool: Vec::with_capacity(REUSABLE),
+                live: Arc::new(AtomicUsize::new(0)),
                 forwarded: 0,
                 dropped: 0,
             })
             .collect()
     }
-    fn send(&mut self, id: usize, packet: Vec<u8>) {
+    fn copy_forwarded(&mut self, bytes: &[u8]) -> Packet {
+        if bytes.len() > MAX_REUSABLE_SIZE {
+            return Packet::local(bytes.to_vec());
+        }
+        let mut packet = self.pool.pop().unwrap_or_else(|| {
+            let origin = self
+                .live
+                .try_update(Relaxed, Relaxed, |live| {
+                    (live < REUSABLE).then_some(live + 1)
+                })
+                .ok()
+                .map(|_| Origin {
+                    id: self.id,
+                    live: Arc::clone(&self.live),
+                });
+            Packet {
+                bytes: Vec::new(),
+                origin,
+            }
+        });
+        packet.bytes.clear();
+        if packet.bytes.capacity() < bytes.len() {
+            packet.bytes.reserve_exact(bytes.len());
+        }
+        packet.bytes.extend_from_slice(bytes);
+        packet
+    }
+    fn send(&mut self, id: usize, bytes: &[u8]) {
+        let packet = self.copy_forwarded(bytes);
         match self.senders[id].try_send(packet) {
             Ok(()) => self.forwarded += 1,
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => self.dropped += 1,
+            Err(TrySendError::Full(packet) | TrySendError::Disconnected(packet)) => {
+                self.dropped += 1;
+                self.recycle(packet);
+            }
         }
     }
     /// Return locally owned packets, or forward them without blocking the RX ring.
-    pub fn route(&mut self, packet: Vec<u8>) -> Option<Vec<u8>> {
-        match destination(&packet, self.source, self.senders.len()) {
+    pub fn route(&mut self, packet: &[u8]) -> Option<Packet> {
+        match destination(packet, self.source, self.senders.len()) {
             Destination::Worker(id) if id != self.id => {
                 self.send(id, packet);
                 None
@@ -100,18 +199,73 @@ impl Dispatch {
             Destination::All => {
                 for id in 0..self.senders.len() {
                     if id != self.id {
-                        self.send(id, packet.clone());
+                        self.send(id, packet);
                     }
                 }
-                Some(packet)
+                Some(Packet::local(packet.to_vec()))
             }
-            _ => Some(packet),
+            _ => Some(Packet::local(packet.to_vec())),
         }
     }
-    pub fn receive(&self) -> Option<Vec<u8>> {
+    pub fn receive(&self) -> Option<Packet> {
         self.receiver.try_recv().ok()
     }
+
+    pub fn recycle(&mut self, mut packet: Packet) {
+        let Some(origin) = &packet.origin else { return };
+        let id = origin.id;
+        packet.bytes.clear();
+        if id == self.id {
+            debug_assert!(self.pool.len() < REUSABLE);
+            self.pool.push(packet);
+            return;
+        }
+        if self.returning.len != 0 && self.return_to != id {
+            self.flush_returns();
+        }
+        self.return_to = id;
+        self.returning.packets[self.returning.len] = Some(packet);
+        self.returning.len += 1;
+        if self.returning.len == RETURN_BATCH {
+            self.flush_returns();
+        }
+    }
+
+    fn flush_returns(&mut self) {
+        if self.returning.len != 0 {
+            // These packets have been consumed; failing to retain their buffers
+            // is not a dropped packet and must not change the data-drop counter.
+            let _ =
+                self.return_senders[self.return_to].try_send(std::mem::take(&mut self.returning));
+        }
+    }
+
+    pub fn service_returns(&mut self) {
+        if self.senders.len() == 1 {
+            return;
+        }
+        // Flush partial batches even when this worker has no incoming traffic.
+        self.flush_returns();
+        // Bound the turn even if other workers refill the return channel.
+        for _ in 0..RETURN_CAPACITY {
+            let Ok(batch) = self.returned.try_recv() else {
+                break;
+            };
+            for packet in batch.packets.into_iter().flatten() {
+                debug_assert_eq!(packet.origin.as_ref().unwrap().id, self.id);
+                self.recycle(packet);
+            }
+        }
+    }
 }
+impl Drop for Dispatch {
+    fn drop(&mut self) {
+        self.flush_returns();
+    }
+}
+
+#[cfg(test)]
+mod recycle_tests;
 
 #[cfg(test)]
 mod tests {
@@ -133,8 +287,8 @@ mod tests {
             let owner = (port as usize - FIRST_PORT) % 4;
             let ingress = (owner + 1) % 4;
             let p = tcp(port);
-            assert!(group[ingress].route(p.clone()).is_none());
-            assert_eq!(group[owner].receive(), Some(p));
+            assert!(group[ingress].route(&p).is_none());
+            assert_eq!(group[owner].receive().map(|p| p.bytes), Some(p));
             assert!(group[owner].receive().is_none());
         }
     }
@@ -146,8 +300,8 @@ mod tests {
             let ingress = (owner + 1) % 4;
             let mut packet = tcp(port);
             packet[23] = 17;
-            assert!(group[ingress].route(packet.clone()).is_none());
-            assert_eq!(group[owner].receive(), Some(packet));
+            assert!(group[ingress].route(&packet).is_none());
+            assert_eq!(group[owner].receive().map(|p| p.bytes), Some(packet));
         }
     }
     #[test]
@@ -156,11 +310,11 @@ mod tests {
         let mut p = vec![0; 42];
         p[12..22].copy_from_slice(&[8, 6, 0, 1, 8, 0, 6, 4, 0, 2]);
         p[38..42].copy_from_slice(&SOURCE.octets());
-        assert_eq!(group[0].route(p.clone()), Some(p.clone()));
-        assert_eq!(group[1].receive(), Some(p.clone()));
-        assert_eq!(group[2].receive(), Some(p.clone()));
+        assert_eq!(group[0].route(&p).map(|p| p.bytes), Some(p.clone()));
+        assert_eq!(group[1].receive().map(|p| p.bytes), Some(p.clone()));
+        assert_eq!(group[2].receive().map(|p| p.bytes), Some(p.clone()));
         p[21] = 1;
-        assert!(group[0].route(p).is_some());
+        assert!(group[0].route(&p).is_some());
         assert!(group[1].receive().is_none());
         assert!(group[2].receive().is_none());
     }
@@ -168,7 +322,7 @@ mod tests {
     fn bounded_backpressure_and_invalid_frames() {
         let mut group = Dispatch::group(2, SOURCE);
         for _ in 0..=CAPACITY {
-            group[0].route(tcp(1025));
+            group[0].route(&tcp(1025));
         }
         assert_eq!(group[0].forwarded, CAPACITY as u64);
         assert_eq!(group[0].dropped, 1);

@@ -1,4 +1,5 @@
 //! One UMEM, one queue, one owner. RX and TX frame pools never overlap.
+use crate::dispatch::{Dispatch, Packet};
 use anyhow::{Context, Result};
 use smoltcp::{
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
@@ -23,7 +24,7 @@ pub struct XdpDevice {
     pending_tx: VecDeque<FrameDesc>,
     refill: Vec<FrameDesc>,
     scratch: [FrameDesc; BATCH],
-    packets: VecDeque<Vec<u8>>,
+    packets: VecDeque<Packet>,
     dispatch: Option<crate::dispatch::Dispatch>,
 }
 
@@ -79,6 +80,9 @@ impl XdpDevice {
     }
 
     pub fn service(&mut self) -> Result<()> {
+        if let Some(dispatch) = &mut self.dispatch {
+            dispatch.service_returns();
+        }
         // SAFETY: scratch only receives descriptors from our UMEM. Only completed
         // TX frames return to free_tx; submitted frames are not accessed meanwhile.
         let n = unsafe { self.completion.consume(&mut self.scratch) };
@@ -97,13 +101,14 @@ impl XdpDevice {
             // SAFETY: consumed RX descriptors belong to our UMEM; copy before refill.
             let n = unsafe { self.rx.consume(&mut self.scratch) };
             for frame in &self.scratch[..n] {
-                let bytes = unsafe { self.umem.data(frame) }.contents().to_vec();
+                let data = unsafe { self.umem.data(frame) };
+                let bytes = data.contents();
                 if let Some(dispatch) = &mut self.dispatch {
                     if let Some(bytes) = dispatch.route(bytes) {
                         self.packets.push_back(bytes);
                     }
                 } else {
-                    self.packets.push_back(bytes);
+                    self.packets.push_back(Packet::local(bytes.to_vec()));
                 }
                 self.refill.push(*frame);
             }
@@ -128,41 +133,71 @@ impl XdpDevice {
     }
 }
 
-pub struct Rx(Vec<u8>);
-impl RxToken for Rx {
+pub struct Rx<'a> {
+    packet: Option<Packet>,
+    dispatch: Option<&'a mut Dispatch>,
+}
+impl RxToken for Rx<'_> {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
-        f(&self.0)
+        f(self.packet.as_ref().unwrap().bytes())
     }
 }
-pub struct Tx<'a>(&'a mut XdpDevice);
+impl Drop for Rx<'_> {
+    fn drop(&mut self) {
+        if let Some(dispatch) = &mut self.dispatch {
+            dispatch.recycle(self.packet.take().unwrap());
+        }
+    }
+}
+pub struct Tx<'a> {
+    free_tx: &'a mut Vec<FrameDesc>,
+    pending_tx: &'a mut VecDeque<FrameDesc>,
+    umem: &'a Umem,
+}
 impl TxToken for Tx<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        let mut frame = self.0.free_tx.pop().expect("token reserves a free frame");
         let mut packet = [0u8; 1514];
         let result = f(&mut packet[..len]);
+        let mut frame = self.free_tx.pop().expect("token reserves a free frame");
         // SAFETY: frame was exclusively removed from free_tx and is not submitted.
-        unsafe { self.0.umem.data_mut(&mut frame) }
+        unsafe { self.umem.data_mut(&mut frame) }
             .cursor()
             .write_all(&packet[..len])
             .expect("MTU fits UMEM frame");
-        self.0.pending_tx.push_back(frame);
+        self.pending_tx.push_back(frame);
         result
     }
 }
 impl Device for XdpDevice {
-    type RxToken<'a> = Rx;
+    type RxToken<'a> = Rx<'a>;
     type TxToken<'a> = Tx<'a>;
-    fn receive(&mut self, _: Instant) -> Option<(Rx, Tx<'_>)> {
+    fn receive(&mut self, _: Instant) -> Option<(Rx<'_>, Tx<'_>)> {
         if self.free_tx.is_empty() {
             return None;
         }
-        self.packets.pop_front().map(|p| (Rx(p), Tx(self)))
+        self.packets.pop_front().map(|packet| {
+            (
+                Rx {
+                    packet: Some(packet),
+                    dispatch: self.dispatch.as_mut(),
+                },
+                Tx {
+                    free_tx: &mut self.free_tx,
+                    pending_tx: &mut self.pending_tx,
+                    umem: &self.umem,
+                },
+            )
+        })
     }
     fn transmit(&mut self, _: Instant) -> Option<Tx<'_>> {
         if self.free_tx.is_empty() {
             None
         } else {
-            Some(Tx(self))
+            Some(Tx {
+                free_tx: &mut self.free_tx,
+                pending_tx: &mut self.pending_tx,
+                umem: &self.umem,
+            })
         }
     }
     fn capabilities(&self) -> DeviceCapabilities {
@@ -173,3 +208,6 @@ impl Device for XdpDevice {
         caps
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests;
