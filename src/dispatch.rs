@@ -155,6 +155,9 @@ impl Dispatch {
         if bytes.len() > MAX_REUSABLE_SIZE {
             return Packet::local(bytes.to_vec());
         }
+        if self.pool.is_empty() {
+            self.reclaim_returns();
+        }
         let mut packet = self.pool.pop().unwrap_or_else(|| {
             let origin = self
                 .live
@@ -241,11 +244,13 @@ impl Dispatch {
     }
 
     pub fn service_returns(&mut self) {
-        if self.senders.len() == 1 {
-            return;
-        }
         // Flush partial batches even when this worker has no incoming traffic.
         self.flush_returns();
+    }
+
+    fn reclaim_returns(&mut self) {
+        // An empty local pool is the only reason to read the reverse channel.
+        // Idle workers and workers serving local traffic need no return polling.
         // Bound the turn even if other workers refill the return channel.
         for _ in 0..RETURN_CAPACITY {
             let Ok(batch) = self.returned.try_recv() else {

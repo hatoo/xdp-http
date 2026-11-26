@@ -34,6 +34,9 @@ fn asymmetric_reuse_is_bounded_and_allocation_free_after_warmup() {
                     assert!(group[owner].receive().is_none());
                     group[owner].service_returns();
                     group[0].service_returns();
+                    // Returned buffers remain in the reverse channel until demand.
+                    assert!(group[0].pool.is_empty());
+                    group[0].reclaim_returns();
                     assert_eq!(group[0].live.load(Relaxed), width);
                     assert_eq!(group[0].pool.len(), width);
                     assert_eq!(group[0].dropped, 0);
@@ -112,6 +115,7 @@ fn full_data_channel_keeps_4096_credits_and_exact_once_delivery() {
     assert!(group[1].receive().is_none());
     group[1].service_returns();
     group[0].service_returns();
+    group[0].reclaim_returns();
     assert_eq!(group[0].pool.len(), REUSABLE);
     assert_eq!(group[0].dropped, 1);
 }
@@ -132,6 +136,7 @@ fn full_return_channel_releases_consumed_buffers_without_packet_drops() {
     assert_eq!(group[0].forwarded, REUSABLE as u64);
     assert_eq!(group[0].dropped + group[1].dropped, 0);
     group[0].service_returns();
+    group[0].reclaim_returns();
     assert_eq!(group[0].pool.len(), RETURN_CAPACITY);
 }
 
@@ -236,4 +241,31 @@ fn independent_threads_recycle_without_blocking_or_reordering() {
     });
     drop(receiver);
     assert_eq!(credits.load(Relaxed), 0);
+}
+
+#[test]
+fn returns_wait_bounded_until_the_origin_needs_another_copy() {
+    let mut group = Dispatch::group(2, SOURCE);
+    let input = tcp(1, 0, 1514);
+    group[0].route(&input);
+    let packet = group[1].receive().unwrap();
+    let ptr = packet.bytes().as_ptr();
+    group[1].recycle(packet);
+    group[1].service_returns();
+    for _ in 0..100 {
+        group[0].service_returns();
+    }
+    assert!(group[0].pool.is_empty());
+    assert_eq!(group[0].live.load(Relaxed), 1);
+    let counts = allocations::measure(|| {
+        group[0].route(&input);
+        let packet = group[1].receive().unwrap();
+        assert_eq!(packet.bytes().as_ptr(), ptr);
+        assert_eq!(packet.bytes(), input);
+        group[1].recycle(packet);
+        group[1].service_returns();
+    });
+    assert_eq!(counts, allocations::Counts::default());
+    assert_eq!(group[0].forwarded, 2);
+    assert_eq!(group[0].dropped, 0);
 }
