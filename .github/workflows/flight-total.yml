@@ -1,0 +1,65 @@
+name: QUIC flight accounting with large responses
+
+on:
+  push:
+  pull_request:
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+permissions:
+  contents: read
+
+jobs:
+  flight-total:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check out independent finite large-response fixtures
+        uses: actions/checkout@v4
+        with:
+          ref: dbc49d58d7f0311823d19d37914c1cc1bfbfb475
+          path: .large-fixtures
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install native and independent peer dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libclang-dev libelf-dev zlib1g-dev iproute2 ethtool python3-venv
+          python -m venv .venv
+          .venv/bin/python -m pip install -r scripts/h3-requirements.txt
+          mkdir -p ci-results
+      - name: Check exact response receipt and error oracles
+        run: |
+          python -m unittest discover -s .large-fixtures/scripts -p 'test_h3_large.py' -v 2>&1 | tee ci-results/ledger-tests.log
+          .venv/bin/python -m unittest discover -s .large-fixtures/tests -p 'test_h3_large_server.py' -v 2>&1 | tee ci-results/fixture-tests.log
+          cargo test --locked flight_ 2>&1 | tee ci-results/flight-debug.log
+          cargo test --locked --release flight_ 2>&1 | tee ci-results/flight-release.log
+      - name: Build and identify the candidate
+        run: |
+          cargo build --locked --release
+          git rev-parse HEAD > ci-results/revision.txt
+          git -C .large-fixtures rev-parse HEAD > ci-results/fixture-revision.txt
+          rustc -Vv > ci-results/rustc.txt
+          uname -a > ci-results/kernel.txt
+          lscpu > ci-results/cpu.txt
+          git ls-files 'src/*' Cargo.toml Cargo.lock .github/workflows/flight-total.yml | xargs sha256sum > ci-results/sources.txt
+          git -C .large-fixtures ls-files 'scripts/*' 'tests/*' | sed 's|^|.large-fixtures/|' | xargs sha256sum > ci-results/fixture-sources.txt
+          sha256sum target/release/xdp-http > ci-results/binary.sha256
+      - name: Large complete partial reset and timeout responses over AF_XDP
+        run: |
+          sudo .venv/bin/python .large-fixtures/scripts/smoke_h3_large.py \
+            --binary "$PWD/target/release/xdp-http" --output "$PWD/ci-results/large" \
+            2>&1 | tee ci-results/large.log
+          sha256sum --check ci-results/binary.sha256
+      - name: Preserve raw receipts and source bindings
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: flight-total-${{ github.sha }}
+          path: ci-results/
+          if-no-files-found: warn

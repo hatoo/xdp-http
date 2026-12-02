@@ -2529,6 +2529,7 @@ mod tests {
 
     mod credit;
     mod credit_wire;
+    mod flight_total;
     mod receive;
     mod receive_limits;
     mod stream_limits;
