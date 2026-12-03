@@ -1,5 +1,7 @@
 use super::*;
 
+mod metadata;
+
 fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
     let mut bytes = vec![
         (payload.len() >> 16) as u8,
@@ -453,6 +455,13 @@ fn hyper_h2_interoperability() {
         "/truncated",
         "/reset",
         "/stall",
+        "/length-103",
+        "/length-204",
+        "/length-trailer",
+        "/length-continuation",
+        "/length-mixed",
+        "/valid-204",
+        "/valid-304",
     ] {
         let mut socket = TcpStream::connect(format!("127.0.0.1:{}", port.trim())).unwrap();
         socket.set_nonblocking(true).unwrap();
@@ -490,7 +499,19 @@ fn hyper_h2_interoperability() {
             std::thread::yield_now();
         }
         assert_eq!(stats.started, 4, "{path}");
-        if ["/truncated", "/reset", "/stall"].contains(&path) {
+        if path == "/length-mixed" {
+            assert_eq!((stats.completed, stats.errors, stats.timeouts), (2, 2, 0));
+        } else if [
+            "/truncated",
+            "/reset",
+            "/stall",
+            "/length-103",
+            "/length-204",
+            "/length-trailer",
+            "/length-continuation",
+        ]
+        .contains(&path)
+        {
             assert_eq!((stats.completed, stats.errors), (0, 4), "{path}");
             assert_eq!(
                 stats.timeouts,

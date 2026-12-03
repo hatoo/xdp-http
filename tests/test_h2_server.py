@@ -10,6 +10,8 @@ import h2.settings
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from h2_server import CONTINUATION_VALUE, CONTINUATION_BYTES, CONTINUATION_HUFFMAN, FixtureHuffman
+from h2_server import METADATA_PATHS, metadata_response
+from hyperframe.frame import Frame, HeadersFrame, ContinuationFrame, DataFrame
 
 
 HEADERS = [(':status', '200'), ('content-length', '13'),
@@ -17,6 +19,60 @@ HEADERS = [(':status', '200'), ('content-length', '13'),
 
 
 class FixtureEncodingTests(unittest.TestCase):
+    def test_metadata_fixture_wire_is_independently_decodable(self):
+        for path in METADATA_PATHS:
+            client = h2.connection.H2Connection()
+            client.initiate_connection()
+            client.update_settings({h2.settings.SettingCodes.HEADER_TABLE_SIZE: 0})
+            for sid in [1, 3]:
+                client.send_headers(sid, [(':method', 'GET'), (':scheme', 'http'),
+                                         (':authority', 'localhost'), (':path', path)], end_stream=True)
+            server = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=False))
+            server.initiate_connection()
+            server.receive_data(client.data_to_send())
+            server.data_to_send()
+            decoder = hpack.Decoder()
+            for sid in [1, 3]:
+                self.assertTrue(metadata_response(server, sid, path))
+                wire = memoryview(server.data_to_send())
+                blocks, block, body, continuations, endings = [], b'', b'', 0, 0
+                while wire:
+                    frame, size = Frame.parse_frame_header(wire[:9])
+                    frame.parse_body(wire[9:9 + size])
+                    wire = wire[9 + size:]
+                    self.assertEqual(frame.stream_id, sid)
+                    endings += 'END_STREAM' in frame.flags
+                    if isinstance(frame, (HeadersFrame, ContinuationFrame)):
+                        continuations += isinstance(frame, ContinuationFrame)
+                        block += frame.data
+                        if 'END_HEADERS' in frame.flags:
+                            blocks.append(decoder.decode(block))
+                            block = b''
+                    elif isinstance(frame, DataFrame):
+                        body += frame.data
+                self.assertFalse(block)
+                self.assertEqual(endings, 1)
+                if path == '/length-103':
+                    self.assertEqual(blocks, [[(':status', '103'), ('content-length', '0')],
+                                              [(':status', '200'), ('content-length', '0')]])
+                elif path in ('/length-204', '/length-continuation'):
+                    self.assertEqual(blocks[0][:2], [(':status', '204'), ('content-length', '0')])
+                    self.assertEqual(bool(continuations), path == '/length-continuation')
+                    if continuations:
+                        self.assertEqual(blocks[0][2], ('x-fixture', CONTINUATION_VALUE))
+                elif path == '/valid-204':
+                    self.assertEqual(blocks, [[(':status', '204')]])
+                elif path == '/valid-304':
+                    self.assertEqual(blocks, [[(':status', '304'), ('content-length', '13')]])
+                else:
+                    expected = [[(':status', '200'), ('content-length', '13')]]
+                    if path != '/length-mixed' or sid == 1:
+                        expected.append([('content-length', '0')])
+                    self.assertEqual(blocks, expected)
+                    self.assertEqual(body, b'hello world!!')
+                if path not in ('/length-trailer', '/length-mixed'):
+                    self.assertEqual(body, b'')
+
     def test_block_bytes_and_dynamic_table_updates_match(self):
         original = hpack.Encoder()
         cached = hpack.Encoder()
