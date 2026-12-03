@@ -26,6 +26,37 @@ class FixtureHuffman:
         return self.encoder.encode(value)
 
 
+METADATA_PATHS = (
+    '/length-103', '/length-204', '/length-trailer', '/length-continuation',
+    '/length-mixed', '/valid-204', '/valid-304',
+)
+
+
+def metadata_response(conn, sid, path):
+    """Use independent hyper-h2/HPACK framing, including deliberately bad fields."""
+    if path not in METADATA_PATHS:
+        return False
+    if path == '/valid-204':
+        conn.send_headers(sid, [(':status', '204')], end_stream=True)
+    elif path == '/valid-304':
+        conn.send_headers(sid, [(':status', '304'), ('content-length', '13')], end_stream=True)
+    elif path == '/length-103':
+        conn.send_headers(sid, [(':status', '103'), ('content-length', '0')])
+        conn.send_headers(sid, [(':status', '200'), ('content-length', '0')], end_stream=True)
+    elif path in ('/length-204', '/length-continuation'):
+        headers = [(':status', '204'), ('content-length', '0')]
+        if path == '/length-continuation':
+            headers.append(('x-fixture', CONTINUATION_VALUE))
+        conn.send_headers(sid, headers, end_stream=True)
+    else:
+        good = path == '/length-mixed' and sid % 4 == 3
+        conn.send_headers(sid, [(':status', '200'), ('content-length', '13')])
+        conn.send_data(sid, b'hello world!!', pad_length=2, end_stream=good)
+        if not good:
+            conn.send_headers(sid, [('content-length', '0')], end_stream=True)
+    return True
+
+
 class Handler(socketserver.BaseRequestHandler):
     def handle(self):
         conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=False, header_encoding='utf-8'))
@@ -39,6 +70,8 @@ class Handler(socketserver.BaseRequestHandler):
                     if isinstance(event, h2.events.RequestReceived):
                         path = dict(event.headers)[':path']
                         sid = event.stream_id
+                        if metadata_response(conn, sid, path):
+                            continue
                         if path == '/stall':
                             continue
                         if path == '/reset':

@@ -62,13 +62,15 @@ else:
     record('client', executable=str(pathlib.Path(sys.argv[0]).resolve()), threads=threads, path=path)
     if path == env.get('DISPATCH_FAIL_CASE'):
         sys.exit(139)
-    negative = path in ('/truncated', '/reset', '/stall')
-    completed = 0 if negative else threads * 2
+    negative = path in ('/truncated', '/reset', '/stall', '/length-103', '/length-204', '/length-trailer', '/length-continuation')
+    mixed = path == '/length-mixed'
+    completed = 0 if negative else threads if mixed else threads * 2
     print(f'threads: {threads}\ndispatch_drops: 0\nstarted: {threads * 2}\ncompleted: {completed}')
-    print(f'request_errors: {threads * 2 if negative else 0}\nconnect_errors: 0')
-    print(f'timeouts: {threads * 2 if path == "/stall" else 0}\nstatus_2xx: {completed}')
+    print(f'request_errors: {threads * 2 - completed}\nconnect_errors: 0')
+    print(f'timeouts: {threads * 2 if path == "/stall" else 0}\nstatus_2xx: {0 if path == "/valid-304" else completed}')
+    print(f'status_3xx: {completed if path == "/valid-304" else 0}')
     for i in range(threads):
-        print(f'worker_{i}_started: 2\nworker_{i}_completed: {0 if negative else 2}')
+        print(f'worker_{i}_started: 2\nworker_{i}_completed: {completed // threads}')
     sys.exit(1 if negative else 0)
 '''
 
@@ -134,7 +136,9 @@ class SmokeDispatchTests(unittest.TestCase):
     def assert_matrix(self, result, events, expected_binary, protocols):
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
         paths = {'h1': ('/', '/chunked', '/close', '/truncated', '/reset', '/stall'),
-                 'h2': ('/', '/interim', '/continuation', '/trailers', '/large', '/truncated', '/reset', '/stall'),
+                 'h2': ('/', '/interim', '/continuation', '/trailers', '/large', '/truncated', '/reset', '/stall',
+                        '/length-103', '/length-204', '/length-trailer', '/length-continuation',
+                        '/length-mixed', '/valid-204', '/valid-304'),
                  'h3': ('/', '/interim', '/trailers', '/large', '/truncated', '/reset', '/stall')}
         expected = [(protocol, workers, path) for protocol in protocols
                     for workers in (1, 2) for path in paths[protocol]]

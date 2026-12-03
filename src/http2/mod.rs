@@ -259,6 +259,24 @@ impl Client {
     ) -> Result<()> {
         let (status, length) = hpack::decode_response(block)?;
         if let Some(s) = self.streams.get_mut(stream) {
+            // RFC 9110 sections 8.6 and 6.5.1 forbid Content-Length in
+            // informational/204 responses and trailers. Decode the entire
+            // block first so a compression error still fails the connection.
+            // As in shb's response finalization (LICENSE-shb), do not sample
+            // a malformed response or discard unrelated parallel requests.
+            if length.is_some()
+                && (s.status.is_some()
+                    || status.is_some_and(|code| (100..200).contains(&code) || code == 204))
+            {
+                self.streams.remove(stream);
+                stats.errors += 1;
+                if self.output.len() + 13 <= MAX_OUTPUT {
+                    self.frame(3, 0, stream, &1u32.to_be_bytes()); // PROTOCOL_ERROR
+                } else {
+                    self.goaway = true;
+                }
+                return Ok(());
+            }
             match (s.status, status) {
                 (None, Some(code)) if (100..200).contains(&code) => {
                     ensure!(code != 101 && !end, "invalid informational response")
