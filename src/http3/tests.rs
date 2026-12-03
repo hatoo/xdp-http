@@ -1,6 +1,7 @@
 use super::*;
 mod critical;
 mod critical_wire;
+mod uni_credit;
 #[test]
 #[ignore = "requires aioquic fixture Python"]
 fn aioquic_interoperability() {
