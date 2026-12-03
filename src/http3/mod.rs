@@ -152,14 +152,14 @@ impl Client {
                 self.last_progress = now;
             }
         }
-        let expired: Vec<_> = self
-            .requests
-            .iter()
-            .filter(|(_, r)| now.duration_since(r.start) >= timeout)
-            .map(|(&id, _)| id)
-            .collect();
-        for id in expired {
-            self.requests.remove(&id);
+        // Request IDs and their fixed start times increase together. Removing
+        // completed/reset streams out of order leaves the oldest live request
+        // first, so a live deadline means every later request is still live.
+        while let Some((&id, r)) = self.requests.first_key_value() {
+            if now.duration_since(r.start) < timeout {
+                break;
+            }
+            self.requests.pop_first();
             stats.errors += 1;
             stats.timeouts += 1;
             self.quic.retire(id, proto::H3_REQUEST_CANCELLED);

@@ -1,6 +1,7 @@
 use super::*;
 mod critical;
 mod critical_wire;
+mod expiration;
 mod uni_credit;
 #[test]
 #[ignore = "requires aioquic fixture Python"]
