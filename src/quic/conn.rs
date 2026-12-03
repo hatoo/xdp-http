@@ -283,6 +283,8 @@ pub struct Connection {
     peer_uni: Vec<PeerUni>,
     /// Our own unidirectional streams
     local_uni: Vec<(u64, SendStream)>,
+    /// Conservative: false only when no local uni send half has pending work.
+    local_uni_pending: bool,
 
     rtt: Rtt,
     /// When the first RTT sample was taken. Persistent congestion is only
@@ -427,6 +429,7 @@ impl Connection {
             max_peer_uni: local_params.initial_max_streams_uni,
             peer_uni: Vec::new(),
             local_uni: Vec::new(),
+            local_uni_pending: false,
             rtt: Rtt::default(),
             rtt_sampled_at: None,
             congestion: Congestion::default(),
@@ -1029,27 +1032,35 @@ impl Connection {
         // for the three of them - they are stream data like any other and
         // count against the connection's limit (RFC 9000 Section 4.1). Leaving
         // them out let the total drift below what the peer was counting.
-        for i in 0..self.local_uni.len() {
-            let credit = self.max_data_peer.saturating_sub(self.data_sent);
-            let avail = room(out);
-            if avail < 16 {
-                break;
+        // Adapted from shb's local-uni gate (hatoo/shb, bad6d2b).
+        // A blocked next_send is not evidence that a stream has drained.
+        if self.local_uni_pending {
+            self.local_uni_pending = false;
+            for i in 0..self.local_uni.len() {
+                let credit = self.max_data_peer.saturating_sub(self.data_sent);
+                let avail = room(out);
+                if avail < 16 {
+                    // Unvisited streams may still have work.
+                    self.local_uni_pending = true;
+                    break;
+                }
+                let (id, ref mut send) = self.local_uni[i];
+                let mut sent_len = 0;
+                if let Some((offset, data, fin)) = send.next_send(avail - 16, credit) {
+                    let len = data.len();
+                    frame::put_stream(out, id, offset, fin, data);
+                    sent_len = send.on_sent(offset, len, fin);
+                    frames.push(SentFrame::Stream {
+                        id,
+                        offset,
+                        len,
+                        fin,
+                    });
+                    ack_eliciting = true;
+                }
+                self.data_sent += sent_len as u64;
+                self.local_uni_pending |= send.has_pending();
             }
-            let (id, ref mut send) = self.local_uni[i];
-            let mut sent_len = 0;
-            if let Some((offset, data, fin)) = send.next_send(avail - 16, credit) {
-                let len = data.len();
-                frame::put_stream(out, id, offset, fin, data);
-                sent_len = send.on_sent(offset, len, fin);
-                frames.push(SentFrame::Stream {
-                    id,
-                    offset,
-                    len,
-                    fin,
-                });
-                ack_eliciting = true;
-            }
-            self.data_sent += sent_len as u64;
         }
 
         // Each queued stream gets one turn per packet, and goes to the back if
@@ -2006,6 +2017,9 @@ impl Connection {
     /// limit unblocks one.
     fn queue_send(&mut self, id: u64) {
         let Some(i) = self.stream_index(id) else {
+            if is_client_initiated(id) && stream_dir(id) == Dir::Uni && id / 4 < self.next_uni {
+                self.local_uni_pending = true;
+            }
             return;
         };
         let Some(pair) = self.streams[i].as_mut() else {
@@ -2533,6 +2547,7 @@ mod tests {
     mod receive_limits;
     mod stream_limits;
     mod uni_finished;
+    mod uni_pending;
 
     fn client() -> Connection {
         let tls = crate::tls::client_config(b"h3").unwrap();
@@ -2556,11 +2571,12 @@ mod tests {
         let mut conn = client();
         conn.max_data_peer = 6;
         let id = if uni {
-            let mut send = SendStream::new(100);
-            assert_eq!(send.write(b"abcdefNEW"), 9);
-            send.finish();
-            conn.local_uni.push((2, send));
-            2
+            conn.params.initial_max_streams_uni = 3;
+            conn.params.initial_max_stream_data_uni = 100;
+            let id = conn.open_uni().unwrap();
+            assert_eq!(conn.write(id, b"abcdefNEW"), 9);
+            conn.finish(id);
+            id
         } else {
             conn.max_streams_bidi = 1;
             conn.params.initial_max_stream_data_bidi_remote = 100;
