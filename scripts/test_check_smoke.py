@@ -20,11 +20,13 @@ class CheckSmokeTests(unittest.TestCase):
         check('/valid-304', 0, good304)
         with self.assertRaises(ValueError):
             check('/valid-304', 0, stats(completed=2, errors=0))
-        check('/length-mixed', 1, stats(completed=1, errors=1))
+        check('/length-mixed', 0, stats(completed=1, errors=1))
+        with self.assertRaises(ValueError):
+            check('/length-mixed', 1, stats(completed=1, errors=1))
         for output in (stats(), stats(completed=2, errors=0), stats(completed=1, errors=2),
                        stats(completed=1, errors=1, timeouts=1)):
             with self.assertRaises(ValueError):
-                check('/length-mixed', 1, output)
+                check('/length-mixed', 0, output)
 
     def test_startup_failure_is_not_an_expected_request_error(self):
         with self.assertRaisesRegex(ValueError, 'missing HTTP statistics'):

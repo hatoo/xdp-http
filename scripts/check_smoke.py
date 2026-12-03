@@ -14,7 +14,9 @@ def check(path, status, output, threads=1):
     v = {key: int(values[key]) for key in required}
     success_paths = ('/', '/chunked', '/close', '/interim', '/continuation', '/trailers', '/large', '/valid-204', '/valid-304')
     if path == '/length-mixed':
-        valid = (status == 1 and v['completed'] > 0 and v['request_errors'] > 0
+        # The CLI exits successfully if any response completed; request errors
+        # remain explicit and must account for every unsuccessful stream.
+        valid = (status == 0 and v['completed'] > 0 and v['request_errors'] > 0
                  and v['connect_errors'] == 0 and v['timeouts'] == 0
                  and v['started'] == v['completed'] + v['request_errors']
                  and v['completed'] == v['status_2xx'])

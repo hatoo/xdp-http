@@ -71,7 +71,7 @@ else:
     print(f'status_3xx: {completed if path == "/valid-304" else 0}')
     for i in range(threads):
         print(f'worker_{i}_started: 2\nworker_{i}_completed: {completed // threads}')
-    sys.exit(1 if negative or mixed else 0)
+    sys.exit(1 if negative else 0)
 '''
 
 
