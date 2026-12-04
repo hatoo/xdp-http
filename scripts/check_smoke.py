@@ -12,7 +12,7 @@ def check(path, status, output, threads=1):
         raise ValueError(f'{path}: missing HTTP statistics ({", ".join(sorted(missing))}); '
                          f'generator exited {status}, possibly during startup. See stderr above.')
     v = {key: int(values[key]) for key in required}
-    success_paths = ('/', '/chunked', '/close', '/interim', '/continuation', '/trailers', '/large', '/valid-204', '/valid-304')
+    success_paths = ('/', '/chunked', '/close', '/interim', '/continuation', '/trailers', '/large', '/valid-204', '/valid-304', '/cache-repeat', '/cache-changing', '/cache-large', '/cache-phases')
     if path == '/length-mixed':
         # The CLI exits successfully if any response completed; request errors
         # remain explicit and must account for every unsuccessful stream.

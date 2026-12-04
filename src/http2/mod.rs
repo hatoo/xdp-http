@@ -29,6 +29,7 @@ struct Headers {
     block: Vec<u8>,
 }
 pub struct Client {
+    response_decoder: hpack::ResponseDecoder,
     input: Vec<u8>,
     output: Vec<u8>,
     sent: usize,
@@ -46,6 +47,7 @@ pub struct Client {
 impl Client {
     pub fn new() -> Self {
         let mut c = Self {
+            response_decoder: hpack::ResponseDecoder::new(),
             input: Vec::new(),
             output: PREFACE.to_vec(),
             sent: 0,
@@ -257,7 +259,7 @@ impl Client {
         stats: &mut Stats,
         hist: &mut Histogram<u64>,
     ) -> Result<()> {
-        let (status, length) = hpack::decode_response(block)?;
+        let (status, length) = self.response_decoder.decode(block)?;
         if let Some(s) = self.streams.get_mut(stream) {
             // RFC 9110 sections 8.6 and 6.5.1 forbid Content-Length in
             // informational/204 responses and trailers. Decode the entire

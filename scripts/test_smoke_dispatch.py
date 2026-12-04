@@ -138,7 +138,7 @@ class SmokeDispatchTests(unittest.TestCase):
         paths = {'h1': ('/', '/chunked', '/close', '/truncated', '/reset', '/stall'),
                  'h2': ('/', '/interim', '/continuation', '/trailers', '/large', '/truncated', '/reset', '/stall',
                         '/length-103', '/length-204', '/length-trailer', '/length-continuation',
-                        '/length-mixed', '/valid-204', '/valid-304'),
+                        '/length-mixed', '/valid-204', '/valid-304', '/cache-repeat', '/cache-changing', '/cache-large', '/cache-phases'),
                  'h3': ('/', '/interim', '/trailers', '/large', '/truncated', '/reset', '/stall')}
         expected = [(protocol, workers, path) for protocol in protocols
                     for workers in (1, 2) for path in paths[protocol]]

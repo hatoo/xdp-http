@@ -11,6 +11,7 @@ import h2.settings
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from h2_server import CONTINUATION_VALUE, CONTINUATION_BYTES, CONTINUATION_HUFFMAN, FixtureHuffman
 from h2_server import METADATA_PATHS, metadata_response
+from h2_server import REUSE_PATHS, reuse_response
 from hyperframe.frame import Frame, HeadersFrame, ContinuationFrame, DataFrame
 
 
@@ -19,6 +20,64 @@ HEADERS = [(':status', '200'), ('content-length', '13'),
 
 
 class FixtureEncodingTests(unittest.TestCase):
+    def test_stateless_reuse_wire_covers_hits_misses_large_and_readmission(self):
+        for path in REUSE_PATHS:
+            client = h2.connection.H2Connection()
+            client.initiate_connection()
+            client.update_settings({h2.settings.SettingCodes.HEADER_TABLE_SIZE: 0})
+            server = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=False))
+            server.initiate_connection()
+            server.receive_data(client.data_to_send())
+            client.receive_data(server.data_to_send())
+            decoder = hpack.Decoder()
+            blocks = []
+            for sequence in range(192):
+                sid = sequence * 2 + 1
+                client.send_headers(sid, [(':method', 'GET'), (':scheme', 'http'),
+                                         (':authority', 'localhost'), (':path', path)], end_stream=True)
+                server.receive_data(client.data_to_send())
+                server.data_to_send()
+                self.assertTrue(reuse_response(server, sid, path))
+                response = server.data_to_send()
+                wire = memoryview(response)
+                body = b''
+                endings = 0
+                while wire:
+                    frame, size = Frame.parse_frame_header(wire[:9])
+                    frame.parse_body(wire[9:9 + size])
+                    wire = wire[9 + size:]
+                    self.assertEqual(frame.stream_id, sid)
+                    endings += 'END_STREAM' in frame.flags
+                    if isinstance(frame, HeadersFrame):
+                        self.assertIn('END_HEADERS', frame.flags)
+                        blocks.append(frame.data)
+                        fields = decoder.decode(frame.data)
+                        self.assertEqual(fields[:2], [(':status', '200'), ('content-length', '13')])
+                        self.assertFalse(decoder.header_table.dynamic_entries)
+                        self.assertTrue(all(not field.indexable for field in fields[1:]))
+                        changing = path == '/cache-changing' or (path == '/cache-phases' and 64 <= sequence < 128)
+                        expected = f'{sequence:08x}' if changing else 'constant'
+                        if path == '/cache-large':
+                            expected = '0123456789abcdef' * 8
+                        self.assertEqual(fields[2], ('x-fixture', expected))
+                    elif isinstance(frame, DataFrame):
+                        body += frame.data
+                    else:
+                        self.fail(f'unexpected frame {frame}')
+                self.assertEqual((body, endings), (b'hello world!!', 1))
+                events = client.receive_data(response)
+                self.assertEqual(sum(isinstance(e, h2.events.StreamEnded) for e in events), 1)
+            self.assertEqual(len(blocks), 192)
+            self.assertTrue(all((len(b) > 64) == (path == '/cache-large') for b in blocks))
+            if path in ('/cache-repeat', '/cache-large'):
+                self.assertEqual(len(set(blocks[1:])), 1)
+            elif path == '/cache-changing':
+                self.assertEqual(len(set(blocks)), 192)
+            else:
+                self.assertEqual(len(set(blocks[1:64])), 1)
+                self.assertEqual(len(set(blocks[64:128])), 64)
+                self.assertEqual(len(set(blocks[128:])), 1)
+
     def test_metadata_fixture_wire_is_independently_decodable(self):
         for path in METADATA_PATHS:
             client = h2.connection.H2Connection()

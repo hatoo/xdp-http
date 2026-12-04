@@ -256,7 +256,71 @@ pub fn find_status(block: &[u8]) -> Result<Option<u16>> {
     decode_response(block).map(|h| h.0)
 }
 
+// Adaptive admission adapted from hatoo/shb e6fedb6 (MIT); see LICENSE-shb.
+// Two consecutive misses suspend probing for this many field blocks. A stable
+// response is admitted and hit again within at most two probe intervals.
+const CACHE_SKIP: u8 = 15;
+
+/// One small, fully decoded field block per connection. The byte key owns its
+/// storage and includes every field, including values we do not interpret.
+/// Only stateless representations are admitted; stream semantics are always
+/// checked by the connection after decoding (including on a cache hit).
+pub struct ResponseDecoder {
+    block: [u8; 64],
+    len: u8,
+    misses: u8,
+    skip: u8,
+    headers: (Option<u16>, Option<u64>),
+}
+
+impl ResponseDecoder {
+    pub fn new() -> Self {
+        Self {
+            block: [0; 64],
+            // Also permits an empty trailer block to have an unambiguous key.
+            len: u8::MAX,
+            misses: 0,
+            skip: 0,
+            headers: (None, None),
+        }
+    }
+
+    pub fn decode(&mut self, block: &[u8]) -> Result<(Option<u16>, Option<u64>)> {
+        if block.len() > self.block.len() {
+            return decode_response(block);
+        }
+        if self.skip != 0 {
+            self.skip -= 1;
+            return decode_response(block);
+        }
+        if block.len() == usize::from(self.len) && self.block.get(..block.len()) == Some(block) {
+            self.misses = 0;
+            return Ok(self.headers);
+        }
+        self.misses = (self.misses + 1).min(2);
+        if self.misses == 2 {
+            self.skip = CACHE_SKIP;
+        }
+        let mut reusable = true;
+        let headers = decode_response_inner::<true>(block, &mut reusable)?;
+        if reusable {
+            self.block[..block.len()].copy_from_slice(block);
+            self.len = block.len() as u8;
+            self.headers = headers;
+        }
+        Ok(headers)
+    }
+}
+
 pub fn decode_response(block: &[u8]) -> Result<(Option<u16>, Option<u64>)> {
+    decode_response_inner::<false>(block, &mut true)
+}
+
+// Compile eligibility tracking only into admission, keeping bypasses unchanged.
+fn decode_response_inner<const TRACK_REUSE: bool>(
+    block: &[u8],
+    reusable: &mut bool,
+) -> Result<(Option<u16>, Option<u64>)> {
     let mut status = None;
     let mut length = None;
     let mut saw_field = false;
@@ -292,8 +356,14 @@ pub fn decode_response(block: &[u8]) -> Result<(Option<u16>, Option<u64>)> {
         // Literal field: incremental (01), size update (001), never (0001) or
         // without indexing (0000)
         let name_index = if first & 0x40 != 0 {
+            if TRACK_REUSE {
+                *reusable = false;
+            }
             decode_int(block, &mut pos, 6)?
         } else if first & 0x20 != 0 {
+            if TRACK_REUSE {
+                *reusable = false;
+            }
             // Dynamic table size update, no field follows
             if saw_field || decode_int(block, &mut pos, 5)? != 0 {
                 bail!("invalid dynamic table size update");
@@ -657,3 +727,7 @@ mod tests {
         assert!(find_status(&block).is_err());
     }
 }
+
+#[cfg(test)]
+#[path = "hpack_cache_tests.rs"]
+mod cache_tests;

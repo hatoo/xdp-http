@@ -31,6 +31,26 @@ METADATA_PATHS = (
     '/length-mixed', '/valid-204', '/valid-304',
 )
 
+REUSE_PATHS = ('/cache-repeat', '/cache-changing', '/cache-large', '/cache-phases')
+
+
+def reuse_response(conn, sid, path):
+    """Exercise stateless metadata hits, misses, bypass and later re-admission."""
+    if path not in REUSE_PATHS:
+        return False
+    sequence = sid // 2
+    changing = path == '/cache-changing' or (path == '/cache-phases' and 64 <= sequence % 192 < 128)
+    value = f'{sequence:08x}' if changing else 'constant'
+    if path == '/cache-large':
+        value = '0123456789abcdef' * 8
+    # Sensitive/never-indexed fields are legal with a zero dynamic table and
+    # have no encoder-state dependency. The ordinary fixture still exercises
+    # hyper-h2's default incremental representations.
+    fields = [(':status', '200'), ('content-length', '13'), ('x-fixture', value)]
+    conn.send_headers(sid, [hpack.NeverIndexedHeaderTuple(*field) for field in fields])
+    conn.send_data(sid, b'hello world!!', end_stream=True)
+    return True
+
 
 def metadata_response(conn, sid, path):
     """Use independent hyper-h2/HPACK framing, including deliberately bad fields."""
@@ -71,6 +91,8 @@ class Handler(socketserver.BaseRequestHandler):
                         path = dict(event.headers)[':path']
                         sid = event.stream_id
                         if metadata_response(conn, sid, path):
+                            continue
+                        if reuse_response(conn, sid, path):
                             continue
                         if path == '/stall':
                             continue
