@@ -3,6 +3,12 @@ name: H2 assembly validation C488
 on:
   push:
     branches: [codex/bench-h2-assembly-c488-20261204]
+    # Unrelated CI repairs must not blindly repeat a timing campaign whose
+    # controls may already have failed. Independent confirmation is explicit.
+    paths:
+      - benchmarks/h2_assembly*.py
+      - benchmarks/build_h2_assembly.py
+      - benchmarks/test_h2_assembly.py
 
 permissions:
   contents: read
