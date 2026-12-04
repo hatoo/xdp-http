@@ -109,12 +109,24 @@ static TABLES: Tables = tables();
 
 pub(super) fn validate(bytes: &[u8]) -> Result<()> {
     let mut state = 0;
-    for &byte in bytes {
-        state = TABLES.next[state][(byte >> 4) as usize] as usize;
-        state = TABLES.next[state][(byte & 15) as usize] as usize;
+    // INVALID is absorbing, so a block needs only one EOS check. Bound the
+    // extra work on malformed strings to at most seven more encoded bytes.
+    let (blocks, tail) = bytes.as_chunks::<8>();
+    for block in blocks {
+        for &byte in block {
+            state = TABLES.next[state][(byte >> 4) as usize] as usize;
+            state = TABLES.next[state][(byte & 15) as usize] as usize;
+        }
         if state == INVALID {
             bail!("HPACK Huffman EOS");
         }
+    }
+    for &byte in tail {
+        state = TABLES.next[state][(byte >> 4) as usize] as usize;
+        state = TABLES.next[state][(byte & 15) as usize] as usize;
+    }
+    if state == INVALID {
+        bail!("HPACK Huffman EOS");
     }
     if !TABLES.accepting[state] {
         bail!("invalid HPACK Huffman padding");
@@ -125,6 +137,100 @@ pub(super) fn validate(bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Keep the pre-block loop as an oracle for error classification as well as
+    // acceptance. Independent python-hpack digests below check the code table.
+    fn bytewise_error(bytes: &[u8]) -> Option<&'static str> {
+        let mut state = 0;
+        for &byte in bytes {
+            state = TABLES.next[state][(byte >> 4) as usize] as usize;
+            state = TABLES.next[state][(byte & 15) as usize] as usize;
+            if state == INVALID {
+                return Some("HPACK Huffman EOS");
+            }
+        }
+        (!TABLES.accepting[state]).then_some("invalid HPACK Huffman padding")
+    }
+
+    fn check_bytewise(bytes: &[u8]) {
+        assert_eq!(
+            validate(bytes)
+                .err()
+                .map(|error| error.to_string())
+                .as_deref(),
+            bytewise_error(bytes),
+            "encoded length {}",
+            bytes.len(),
+        );
+    }
+
+    #[test]
+    fn block_and_tail_boundaries_preserve_eos_and_padding_errors() {
+        assert!(
+            TABLES.next[INVALID]
+                .iter()
+                .all(|&next| next as usize == INVALID)
+        );
+        assert!(!TABLES.accepting[INVALID]);
+        for prefix in 0..33 {
+            // Eight-bit symbols place the suffix at every byte within a block;
+            // five-bit symbols put EOS at each possible bit alignment.
+            for bit_offset in 0..8 {
+                let mut codes = vec![(8, 0xf8); prefix];
+                codes.extend(std::iter::repeat_n((5, 0), bit_offset));
+                let valid = encoded(&codes);
+                assert!(validate(&valid).is_ok());
+                check_bytewise(&valid);
+                for extra in [0, 0xff] {
+                    let mut padding = valid.clone();
+                    padding.push(extra);
+                    check_bytewise(&padding);
+                }
+                codes.push((30, 0x3fffffff));
+                let eos = encoded(&codes);
+                for suffix in 0..18 {
+                    for fill in [0, 0xff] {
+                        let mut wire = eos.clone();
+                        wire.extend(std::iter::repeat_n(fill, suffix));
+                        assert_eq!(bytewise_error(&wire), Some("HPACK Huffman EOS"));
+                        check_bytewise(&wire);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn block_validation_matches_bytewise_on_short_and_long_inputs() {
+        check_bytewise(b"");
+        for byte in 0..=255u8 {
+            check_bytewise(&[byte]);
+            for second in 0..=255u8 {
+                check_bytewise(&[byte, second]);
+            }
+        }
+        let mut seed = 0x497u64;
+        for len in [
+            7, 8, 9, 15, 16, 17, 31, 32, 33, 127, 128, 129, 4095, 4096, 4097, 32760,
+        ] {
+            for _ in 0..32 {
+                let bytes: Vec<_> = (0..len)
+                    .map(|_| {
+                        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                        (seed >> 56) as u8
+                    })
+                    .collect();
+                check_bytewise(&bytes);
+            }
+        }
+        for prefix in 0..16 {
+            let mut bytes = vec![0xf8; prefix];
+            bytes.extend_from_slice(&[0xff; 4]);
+            bytes.resize(1024 * 1024, 0);
+            assert_eq!(bytewise_error(&bytes), Some("HPACK Huffman EOS"));
+            check_bytewise(&bytes);
+        }
+    }
 
     fn encoded(codes: &[(u32, u32)]) -> Vec<u8> {
         let mut bits = Vec::new();
