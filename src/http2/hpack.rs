@@ -315,7 +315,11 @@ pub fn decode_response(block: &[u8]) -> Result<(Option<u16>, Option<u64>)> {
             if huffman {
                 // RFC 7541 Appendix B gives one encoding of this fixed name;
                 // compare it directly without decoding or allocating a string.
-                name == b"\xb8\x84\x8d\x36\xa3"
+                let named_status = name == b"\xb8\x84\x8d\x36\xa3";
+                if !named_status && !named_length {
+                    super::huffman::validate(name)?;
+                }
+                named_status
             } else {
                 name == b":status"
             }
@@ -338,6 +342,8 @@ pub fn decode_response(block: &[u8]) -> Result<(Option<u16>, Option<u64>)> {
             if length.replace(n).is_some() {
                 bail!("duplicate content-length");
             }
+        } else if huffman {
+            super::huffman::validate(value)?;
         }
     }
     Ok((status, length))
@@ -506,19 +512,18 @@ mod tests {
     }
 
     #[test]
-    fn similar_or_invalid_literal_names_are_not_a_status() {
+    fn similar_literal_names_are_not_a_status() {
         for name in [
             &[0x42, 0x46, 0x9b, 0x51][..],         // status
             &[0xb9, 0xb9, 0x23, 0x4d, 0xa8],       // :Status
             &[0xb8, 0x84, 0x8d, 0x36, 0xff],       // :statu
             &[0xb8, 0x84, 0x8d, 0x36, 0xa3, 0xcf], // :statusx
-            &[0xb8, 0x84, 0x8d, 0x36, 0xa3, 0xff], // excess padding
-            b":status",                            // not Huffman bytes despite the flag
+            b":status", // valid Huffman for an unrelated name (otKj/.sk6)
         ] {
             let mut block = vec![0, 0x80 | name.len() as u8];
             block.extend_from_slice(name);
             block.extend_from_slice(b"\x03200");
-            // Ignored fields are still skipped, never promoted to :status.
+            // Valid ignored names are never promoted to :status.
             assert_eq!(find_status(&block).unwrap(), None, "{name:?}");
             block.push(0x8e);
             assert_eq!(find_status(&block).unwrap(), Some(500), "{name:?}");
@@ -527,6 +532,41 @@ mod tests {
             find_status(b"\x00\x05\xb8\x84\x8d\x36\xa3\x03200").unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn ignored_huffman_names_and_values_still_require_valid_codes() {
+        for mode in [0x00, 0x10, 0x40] {
+            for bad in [
+                &b"\xff\xff\xff\xff"[..],
+                b"\x18",
+                b"\x1f\xff",
+                b"\xfe",
+                b"\xb8\x84\x8d\x36\xa3\xff",
+            ] {
+                // Both sides of :status, including never/incrementally indexed
+                // fields and indexed names, must reject the compression error.
+                for prefix in [&b""[..], &b"\x88"[..]] {
+                    let mut name = prefix.to_vec();
+                    name.extend_from_slice(&[mode, 0x80 | bad.len() as u8]);
+                    name.extend_from_slice(bad);
+                    name.extend_from_slice(b"\x02ok\x8e");
+                    assert!(decode_response(&name).is_err(), "{name:?}");
+                    for indexed in [false, true] {
+                        let mut value = prefix.to_vec();
+                        if indexed {
+                            encode_int(&mut value, if mode == 0x40 { 6 } else { 4 }, mode, 54);
+                        } else {
+                            value.extend_from_slice(&[mode, 1, b'x']);
+                        }
+                        value.push(0x80 | bad.len() as u8);
+                        value.extend_from_slice(bad);
+                        value.push(0x8e);
+                        assert!(decode_response(&value).is_err(), "{value:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

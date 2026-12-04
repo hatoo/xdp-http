@@ -63,14 +63,17 @@ else:
     if path == env.get('DISPATCH_FAIL_CASE'):
         sys.exit(139)
     negative = path in ('/truncated', '/reset', '/stall', '/length-103', '/length-204', '/length-trailer', '/length-continuation')
-    mixed = path == '/length-mixed'
+    negative = negative or path.startswith(('/huffman-eos-', '/huffman-padding-', '/huffman-overlong-', '/huffman-truncated-')) or path == '/huffman-trailer'
+    mixed = path in ('/length-mixed', '/huffman-mixed')
     completed = 0 if negative else threads if mixed else threads * 2
     print(f'threads: {threads}\ndispatch_drops: 0\nstarted: {threads * 2}\ncompleted: {completed}')
     print(f'request_errors: {threads * 2 - completed}\nconnect_errors: 0')
     print(f'timeouts: {threads * 2 if path == "/stall" else 0}\nstatus_2xx: {0 if path == "/valid-304" else completed}')
     print(f'status_3xx: {completed if path == "/valid-304" else 0}')
+    print(f'latency_samples: {completed}')
     for i in range(threads):
         print(f'worker_{i}_started: 2\nworker_{i}_completed: {completed // threads}')
+        print(f'worker_{i}_latency_samples: {completed // threads}')
     sys.exit(1 if negative else 0)
 '''
 
@@ -140,6 +143,10 @@ class SmokeDispatchTests(unittest.TestCase):
                         '/length-103', '/length-204', '/length-trailer', '/length-continuation',
                         '/length-mixed', '/valid-204', '/valid-304'),
                  'h3': ('/', '/interim', '/trailers', '/large', '/truncated', '/reset', '/stall')}
+        paths['h2'] += tuple(f'/huffman-{fault}-{field}{suffix}'
+                             for fault in ('eos', 'padding', 'overlong', 'truncated')
+                             for field in ('name', 'value') for suffix in ('', '-continuation'))
+        paths['h2'] += ('/huffman-trailer', '/huffman-valid', '/huffman-raw', '/huffman-static', '/huffman-large', '/huffman-mixed')
         expected = [(protocol, workers, path) for protocol in protocols
                     for workers in (1, 2) for path in paths[protocol]]
         clients = [event for event in events if event['kind'] == 'client']

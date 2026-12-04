@@ -8,6 +8,28 @@ def stats(started=2, completed=0, errors=2, timeouts=0):
 
 
 class CheckSmokeTests(unittest.TestCase):
+    def test_huffman_faults_require_exact_samples_and_failure_accounting(self):
+        negative = stats() + 'latency_samples: 0\nworker_0_latency_samples: 0\n'
+        valid = stats(completed=2, errors=0) + 'latency_samples: 2\nworker_0_latency_samples: 2\n'
+        mixed = stats(completed=1, errors=1) + 'latency_samples: 1\nworker_0_latency_samples: 1\n'
+        for path, status, output in [('/huffman-eos-name', 1, negative),
+                                     ('/huffman-padding-value-continuation', 1, negative),
+                                     ('/huffman-trailer', 1, negative),
+                                     ('/huffman-valid', 0, valid), ('/huffman-large', 0, valid),
+                                     ('/huffman-mixed', 0, mixed)]:
+            check(path, status, output)
+            for bad in [output.replace('latency_samples: ', 'omitted_samples: ', 1),
+                        output.replace('latency_samples: ', 'latency_samples: 9', 1),
+                        output.replace('worker_0_latency_samples: ', 'worker_0_latency_samples: 9'),
+                        output.replace('dispatch_drops: 0', 'dispatch_drops: 1'),
+                        output.replace('timeouts: 0', 'timeouts: 1')]:
+                with self.assertRaises(ValueError):
+                    check(path, status, bad)
+        with self.assertRaises(ValueError):
+            check('/huffman-eos-name', 0, valid)
+        with self.assertRaises(ValueError):
+            check('/huffman-mixed', 1, negative)
+
     def test_metadata_success_failure_and_mixed_accounting(self):
         for path in ('/length-103', '/length-204', '/length-trailer', '/length-continuation'):
             check(path, 1, stats())

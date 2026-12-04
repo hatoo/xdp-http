@@ -35,8 +35,9 @@ jobs:
           cargo test --locked --release
       - name: Independent HTTP/2 and HTTP/3 interoperability
         run: |
-          .venv/bin/python -m unittest discover -s tests -p 'test_h2_server.py' -v
+          .venv/bin/python -m unittest discover -s tests -p 'test_h2_*.py' -v
           XDP_HTTP_H2_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release hyper_h2_interoperability -- --ignored --nocapture
+          XDP_HTTP_H2_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release hyper_h2_huffman_validation -- --ignored --nocapture
           XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release aioquic_interoperability -- --ignored --nocapture
       - name: Build and identify the smoke-test binary
         run: |
@@ -54,6 +55,17 @@ jobs:
             XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" \
             unshare --net bash scripts/smoke.sh 2>&1 | tee ci-results/af-xdp-smoke.log
           sha256sum --check ci-results/sha256.txt
+      - name: Original-client Huffman false-success control
+        run: |
+          baseline=b8bb52686107ffcbd782d9421dff4507f0ff1809
+          git fetch --depth=1 origin "$baseline"
+          git worktree add --detach "$RUNNER_TEMP/huffman-baseline" "$baseline"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/huffman-baseline-target" cargo build --locked --release --manifest-path "$RUNNER_TEMP/huffman-baseline/Cargo.toml"
+          printf '%s\n' "$baseline" > ci-results/huffman-baseline-revision.txt
+          sudo env XDP_HTTP_H2_PYTHON="$PWD/.venv/bin/python" \
+            unshare --net "$PWD/.venv/bin/python" tests/qualify_huffman_baseline.py \
+            --binary "$RUNNER_TEMP/huffman-baseline-target/release/xdp-http" \
+            --output "$PWD/ci-results/huffman-baseline"
       - name: Preserve candidate identity and native test evidence
         if: always()
         uses: actions/upload-artifact@v4
