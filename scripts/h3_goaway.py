@@ -128,9 +128,13 @@ class Peer(QuicConnectionProtocol):
             for offset in range(0, len(wire), 4096):
                 end = min(offset + 4096, len(wire))
                 self._quic.send_stream_data(sid, wire[offset:end], end_stream=end == len(wire))
-                self.transmit()
                 if case.body > 4096:
+                    self.transmit()
                     await asyncio.sleep(.002)
+        # Small accepted responses fit together in a single QUIC datagram.
+        # Flushing after every 24-byte response creates unnecessary packets
+        # while duration-limited workers finish their shared drain.
+        self.transmit()
 
     def completed_task(self, task):
         if not task.cancelled() and task.exception() is not None:

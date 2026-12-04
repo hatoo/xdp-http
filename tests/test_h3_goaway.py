@@ -1,13 +1,16 @@
 """Independent wire decoding and falsified-ledger regression cases."""
 import copy
+import asyncio
 from pathlib import Path
 import sys
 import unittest
+from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from aioquic.buffer import Buffer
 import pylsqpack
-from h3_goaway import CASES, goaway, response, varint
+from h3_goaway import CASES, Peer, goaway, response, varint
 from smoke_goaway import audit
 
 
@@ -48,6 +51,26 @@ def evidence(name='large', workers=1):
 
 
 class GoawayTests(unittest.TestCase):
+    def test_small_accepted_responses_are_flushed_together(self):
+        async def run():
+            pending, batches = [], []
+
+            def send(sid, data, end_stream=False):
+                pending.append((sid, data, end_stream))
+
+            def flush():
+                batches.append(pending[:])
+                pending.clear()
+
+            peer = SimpleNamespace(case=CASES['half'], started=0,
+                                   http=SimpleNamespace(_local_control_stream_id=3),
+                                   _quic=SimpleNamespace(send_stream_data=send), transmit=flush)
+            with patch('h3_goaway.asyncio.sleep', new=AsyncMock()):
+                await Peer.answer(peer)
+            self.assertEqual(batches, [[(3, goaway(16), False)],
+                                      [(sid, response(13), True) for sid in (0, 4, 8, 12)]])
+        asyncio.run(run())
+
     def test_literal_wire_decodes_with_independent_libraries(self):
         for size in (13, 32768):
             wire = Buffer(data=response(size))

@@ -30,6 +30,11 @@ Expected counts per connection:
 `lowering` sends cutoffs 24, 24, 12. `partial` leaves an incomplete response on
 rejected stream 12. `large` combines lowering and a partial rejected response
 with two fragmented 32 KiB accepted bodies. Ordinary bodies contain 13 bytes.
+Small accepted responses are queued together before flushing, so the half
+case's four complete responses can share a datagram. Large bodies retain their
+4096-byte fragment flushes. This avoids generating one tiny UDP datagram per
+response while workers finish the final drain; the zero-drop check still fails
+on any observed dispatch drop.
 All cases require zero connect errors and dispatch drops, exact worker and
 merged histogram counts, and complete task/process cleanup. Negative outcomes
 are intentional; they must match the independent request and wire ledger.
