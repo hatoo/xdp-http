@@ -32,7 +32,9 @@ jobs:
           python -m venv .venv
           .venv/bin/python -m pip install -r scripts/h2-requirements.txt
       - name: Accounting and independent frame failure controls
-        run: .venv/bin/python -m unittest discover -s benchmarks -p 'test_h2_assembly.py' -v
+        run: |
+          .venv/bin/python -m unittest discover -s benchmarks -p 'test_h2_assembly.py' -v
+          PYTHONPATH=benchmarks .venv/bin/python -c 'import json; from h2_assembly_bench import topology; print(json.dumps(topology(allow_smt=True), indent=2))' > "$RUNNER_TEMP/c488-preflight.json"
       - name: Build isolated immutable binaries and check actual fixture peers
         run: |
           .venv/bin/python benchmarks/build_h2_assembly.py --workspace "$RUNNER_TEMP/c488-build" --xdp-repository "$PWD"
@@ -44,7 +46,7 @@ jobs:
             --candidate "$RUNNER_TEMP/c488-build/bin/xdp-B" \
             --shb "$RUNNER_TEMP/c488-build/bin/shb" \
             --server-dir "$RUNNER_TEMP/c488-build/bin" \
-            --output "$RUNNER_TEMP/c488-measurements" --duration 5
+            --output "$RUNNER_TEMP/c488-measurements" --duration 5 --allow-smt
       - name: Preserve exact sources, fixtures, controls and all rejected trials
         if: always()
         uses: actions/upload-artifact@v4
@@ -53,4 +55,5 @@ jobs:
           path: |
             ${{ runner.temp }}/c488-build/evidence/
             ${{ runner.temp }}/c488-measurements/
+            ${{ runner.temp }}/c488-preflight.json
           if-no-files-found: error

@@ -36,10 +36,18 @@ These fixtures are test infrastructure, not hfast optimizations.
 `compare.py`, with an additional strict sample/accounting audit. Every trial uses
 fresh client/server network namespaces, generic/SKB XDP and copy mode on veth,
 and disables tx/tso/gso/gro offloads. CPU pools use distinct visible physical
-cores; one/two client workers run only if topology supports disjoint placement.
+cores by default; one/two client workers run only if topology supports disjoint placement.
 The server uses a fixed one/two-worker pool throughout. Queue count matches client
 workers; cross-worker forwarding and drops are retained. Softirq work is not pinned;
 per-CPU snapshots are retained, and client CPU time excludes server/softirq work.
+
+The first hosted runner exposed only CPUs0/1 on one visible core; its peer tests
+passed, but the physical-core preflight correctly prevented any timing. The
+hosted workflow now explicitly selects `--allow-smt`, allowing one client and
+one server worker on separate logical siblings when there is only one visible
+core. Metadata records physical-core sharing and the skipped two-worker case.
+This is an SMT/veth experiment, not separate-core throughput. Available distinct
+cores remain preferred, and control/acceptance thresholds do not change.
 
 All builds and peer checks finish before any timing. Both clients receive GET `/`
 with unchanged request headers, 64 connections, 32 streams per connection,

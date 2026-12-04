@@ -59,23 +59,32 @@ def audit(tool, output, threads):
     return result
 
 
-def topology():
+def select_topology(rows, allow_smt=False):
+    cores = {}
+    for row in rows:
+        cores.setdefault((row['package'], row['core']), row['cpu'])
+    physical = list(cores.values())
+    if len(physical) < 2:
+        if not allow_smt or len(rows) < 2:
+            raise RuntimeError('need two visible cores, or explicit --allow-smt with two logical CPUs')
+        return dict(rows=rows, server_cpus=[rows[0]['cpu']], client_cpus=[rows[1]['cpu']],
+                    worker_counts=[1], shared_physical_core=True,
+                    skipped_two_workers='only two logical CPUs on one visible physical core')
+    n = 2 if len(physical) >= 4 else 1
+    return dict(rows=rows, server_cpus=physical[:n], client_cpus=physical[n:2*n],
+                worker_counts=[1, 2] if n == 2 else [1],
+                shared_physical_core=False,
+                skipped_two_workers=None if n == 2 else 'fewer than four visible physical cores')
+
+
+def topology(allow_smt=False):
     rows = []
     for cpu in sorted(os.sched_getaffinity(0)):
         path = Path(f'/sys/devices/system/cpu/cpu{cpu}/topology')
         rows.append(dict(cpu=cpu, core=int((path / 'core_id').read_text()),
                          package=int((path / 'physical_package_id').read_text()),
                          siblings=(path / 'thread_siblings_list').read_text().strip()))
-    cores = {}
-    for row in rows:
-        cores.setdefault((row['package'], row['core']), row['cpu'])
-    physical = list(cores.values())
-    if len(physical) < 2:
-        raise RuntimeError('need two distinct visible physical cores')
-    n = 2 if len(physical) >= 4 else 1
-    return dict(rows=rows, server_cpus=physical[:n], client_cpus=physical[n:2*n],
-                worker_counts=[1, 2] if n == 2 else [1],
-                skipped_two_workers=None if n == 2 else 'fewer than four visible physical cores')
+    return select_topology(rows, allow_smt)
 
 
 def trial(spec):
@@ -146,7 +155,7 @@ def campaign(args):
         raise ValueError('run as root in the dedicated benchmark runner')
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=False)
-    placement = topology()
+    placement = topology(args.allow_smt)
     paths = [args.baseline, args.candidate, args.shb,
              *(args.server_dir / f'hfast-{mode}' for mode in MODES)]
     hashes = {str(path): digest(path) for path in paths}
@@ -241,6 +250,8 @@ def main():
     parser.add_argument('--duration', type=int, default=5)
     parser.add_argument('--connections', type=int, default=64)
     parser.add_argument('--parallel', type=int, default=32)
+    parser.add_argument('--allow-smt', action='store_true',
+                        help='Explicitly permit disjoint logical CPUs sharing one visible core; record the limitation')
     args = parser.parse_args()
     if args.trial_spec:
         trial(json.loads(args.trial_spec.read_text()))

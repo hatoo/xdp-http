@@ -2,7 +2,7 @@ import copy
 import json
 import unittest
 
-from h2_assembly_bench import audit, control_summary, comparison_summary
+from h2_assembly_bench import audit, control_summary, comparison_summary, select_topology
 from h2_assembly_fixture import BLOCK, Wire, padding
 
 
@@ -136,6 +136,30 @@ class ComparisonTests(unittest.TestCase):
         self.assertTrue(result['all_pairs_above_three_percent'])
         self.assertEqual(result['rss_delta_kib'], 0)
         self.assertEqual(result['p99_ratio'], 1)
+
+
+class TopologyTests(unittest.TestCase):
+    def test_smt_requires_explicit_option_and_distinct_cpus(self):
+        rows = [dict(cpu=i, core=0, package=0) for i in range(2)]
+        with self.assertRaises(RuntimeError):
+            select_topology(rows)
+        selected = select_topology(rows, allow_smt=True)
+        self.assertEqual(selected['server_cpus'], [0])
+        self.assertEqual(selected['client_cpus'], [1])
+        self.assertEqual(selected['worker_counts'], [1])
+        self.assertTrue(selected['shared_physical_core'])
+
+    def test_physical_placement_remains_preferred(self):
+        rows = [dict(cpu=i, core=i//2, package=0) for i in range(8)]
+        selected = select_topology(rows, allow_smt=True)
+        self.assertEqual(selected['server_cpus'], [0, 2])
+        self.assertEqual(selected['client_cpus'], [4, 6])
+        self.assertEqual(selected['worker_counts'], [1, 2])
+        self.assertFalse(selected['shared_physical_core'])
+
+    def test_single_cpu_cannot_be_shared(self):
+        with self.assertRaises(RuntimeError):
+            select_topology([dict(cpu=7, core=0, package=0)], allow_smt=True)
 
 
 if __name__ == '__main__':
