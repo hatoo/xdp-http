@@ -2,16 +2,26 @@
 import pathlib
 import sys
 import unittest
+from unittest.mock import patch
 
 import hpack
 from hpack.huffman_table import decode_huffman
 from hyperframe.frame import DataFrame, Frame, HeadersFrame, ContinuationFrame
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'scripts'))
-from h2_huffman import BODY, HUFFMAN_PATHS, HUFFMAN_BAD_PATHS, response_wire
+from h2_huffman import BODY, HUFFMAN_PATHS, HUFFMAN_BAD_PATHS, response_wire, field_block, constant_field_block
 
 
 class HuffmanWireTests(unittest.TestCase):
+    def test_large_fixture_is_encoded_once_across_streams_and_connections(self):
+        constant_field_block.cache_clear()
+        with patch('h2_huffman.hpack.Encoder', wraps=hpack.Encoder) as encoder:
+            blocks = [field_block('/huffman-large', sid) for sid in (1, 3, 5, 31, 1, 3)]
+        self.assertEqual(encoder.call_count, 1)
+        self.assertTrue(all(block == blocks[0] for block in blocks))
+        self.assertEqual(dict(hpack.Decoder().decode(blocks[0]))['x-fixture'], '0123456789abcdef' * 1600)
+        self.assertEqual(constant_field_block.cache_info().currsize, 1)
+
     def test_rust_validation_oracle_digests(self):
         def digest(strings):
             accepted, value = 0, 14695981039346656037

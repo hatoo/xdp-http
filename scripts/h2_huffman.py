@@ -1,5 +1,6 @@
 """Raw HPACK fault injection, independently framed by hyperframe (test only)."""
 import hpack
+from functools import lru_cache
 from hyperframe.frame import ContinuationFrame, DataFrame, HeadersFrame
 
 
@@ -39,9 +40,17 @@ def string(value, huffman=False):
 
 def field_block(path, sid=1):
     """No dynamic references; each valid block also works after table size zero."""
-    prefix = b'\x20\x88\x0f\x0d\x02' + b'13'
     if path == '/huffman-mixed':
         path = '/huffman-valid' if sid == 1 else '/huffman-eos-value'
+    return constant_field_block(path)
+
+
+@lru_cache(maxsize=len(HUFFMAN_PATHS))
+def constant_field_block(path):
+    # Python's Huffman encoder repeatedly shifts a large integer. Cache these
+    # fixed, table-zero blocks across stream IDs so fixture CPU work cannot
+    # starve the two-worker large-header smoke case before any response is sent.
+    prefix = b'\x20\x88\x0f\x0d\x02' + b'13'
     if path in HUFFMAN_GOOD_PATHS:
         if path == '/huffman-static':
             return prefix + b'\xb6'  # static server: ""
@@ -57,6 +66,10 @@ def field_block(path, sid=1):
     if name_or_value == 'name':
         return prefix + b'\x00' + string(bad, True) + string(b'ok')
     return prefix + b'\x0f\x27' + string(bad, True)  # indexed server name
+
+
+# Warm the expensive block before the server accepts concurrent connections.
+constant_field_block('/huffman-large')
 
 
 def response_wire(path, sid):
