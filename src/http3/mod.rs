@@ -387,6 +387,7 @@ pub fn run_worker(
     }
     iface.poll(crate::net_time(epoch), &mut device, &mut sockets);
     device.service()?;
+    completion.finish();
     let (forwarded, dropped) = device.dispatch_stats();
     Ok(crate::Report {
         stats,

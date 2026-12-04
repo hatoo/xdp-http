@@ -696,6 +696,8 @@ impl Worker {
         iface.poll(net_time(epoch), &mut device, &mut sockets);
         device.service()?;
 
+        completion.finish();
+
         let (forwarded, dropped) = device.dispatch_stats();
         Ok(Report {
             stats,
