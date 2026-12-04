@@ -1,6 +1,8 @@
 use super::*;
 mod critical;
 mod critical_wire;
+mod qpack_accounting;
+mod qpack_wire;
 mod uni_credit;
 #[test]
 #[ignore = "requires aioquic fixture Python"]
@@ -156,3 +158,61 @@ fn malformed_control_streams_and_push_are_rejected() {
 }
 
 mod disruption;
+
+// The shared parser must reject errors in final, interim and trailer sections
+// regardless of how QUIC delivers the encoded bytes.
+#[test]
+fn ignored_huffman_errors_survive_every_transport_split() {
+    let bad = b"\x56\x84\xff\xff\xff\xff";
+    for prefix in [b"\0\0\xd9".as_slice(), b"\0\0\xd8", b"\0\0"] {
+        let mut block = prefix.to_vec();
+        block.extend_from_slice(bad);
+        let mut wire = if prefix.len() == 2 {
+            vec![1, 3, 0, 0, 0xd9]
+        } else {
+            Vec::new()
+        };
+        wire.push(1);
+        crate::quic::varint::put_varint(&mut wire, block.len() as u64);
+        wire.extend(block);
+        for split in 0..=wire.len() {
+            let mut reader = proto::ResponseReader::default();
+            assert!(
+                reader
+                    .feed(&wire[..split])
+                    .and_then(|()| reader.feed(&wire[split..]))
+                    .is_err(),
+                "{prefix:?} {split}"
+            );
+        }
+    }
+}
+
+#[test]
+fn long_huffman_error_at_the_last_octet_is_not_a_completion() {
+    // Valid HPACK 'a' codes (00011) with an invalid final zero padding bit.
+    let mut block = vec![0, 0, 0xd9, 0x56];
+    let mut value = [0x18, 0xc6, 0x31, 0x8c, 0x63].repeat(4000);
+    value.push(0x1f);
+    let mut len = value.len() - 127;
+    block.push(0xff);
+    while len >= 128 {
+        block.push((len as u8 & 127) | 128);
+        len >>= 7;
+    }
+    block.push(len as u8);
+    block.extend(value);
+    let valid = block.clone();
+    *block.last_mut().unwrap() = 0x1e;
+    for (bytes, accepted) in [(valid, true), (block, false)] {
+        let mut wire = vec![1];
+        crate::quic::varint::put_varint(&mut wire, bytes.len() as u64);
+        wire.extend(bytes);
+        let mut reader = proto::ResponseReader::default();
+        let result = wire.chunks(317).try_for_each(|part| reader.feed(part));
+        assert_eq!(result.is_ok(), accepted);
+        if accepted {
+            assert!(reader.complete());
+        }
+    }
+}

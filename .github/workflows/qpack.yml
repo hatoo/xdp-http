@@ -36,6 +36,17 @@ jobs:
           rustc -Vv > ci-results/rustc.txt
           uname -a > ci-results/kernel.txt
           git ls-files 'src/*' 'scripts/*' 'tests/*' Cargo.toml Cargo.lock .github/workflows/qpack.yml | xargs sha256sum > ci-results/sources.txt
+      - name: Independent exact-count QUIC regressions
+        run: |
+          XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release aioquic_qpack_huffman_validation -- --ignored --nocapture 2>&1 | tee ci-results/interop-qpack.log
+      - name: Build and test actual candidate over AF_XDP
+        run: |
+          cargo build --locked --release
+          sha256sum target/release/xdp-http > ci-results/sha256.txt
+          sudo .venv/bin/python scripts/smoke_qpack.py \
+            --binary "$PWD/target/release/xdp-http" --output "$PWD/ci-results/candidate" \
+            2>&1 | tee ci-results/candidate.log
+          sha256sum --check ci-results/sha256.txt
       - name: Original-client AF_XDP false-success control
         run: |
           baseline=ec43cb60d0d064895d816d8f8132dd6de1fc8a5d

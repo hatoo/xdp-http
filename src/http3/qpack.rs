@@ -8,10 +8,9 @@
 //! forbids the peer from inserting either, so decoding needs no dynamic table
 //! and never blocks on one.
 //!
-//! [`find_status`] then walks a field section measuring each field and
-//! stepping over it. That matters more here than in HPACK: a profile of a
-//! saturated HTTP/3 worker spent 47% of its time Huffman-decoding response
-//! header values that a benchmark client never looks at.
+//! Responses decode status and content length. Other fields are validated
+//! without materializing their decoded strings: ignored fields still require
+//! valid Huffman codes and padding before a response can earn a sample.
 
 use anyhow::{Result, bail};
 
@@ -201,8 +200,7 @@ fn is_status_index(index: u64) -> bool {
 
 /// Find `:status` in a response field section
 ///
-/// Every other field is measured and stepped over; none of their names or
-/// values are decoded, which is what keeps Huffman decoding off the hot path.
+/// Other fields are validated without allocating their decoded names or values.
 ///
 /// `Ok(None)` means the section carried no `:status` at all, which is what a
 /// trailer section looks like (RFC 9114 Section 4.1); it is the caller's job
@@ -263,12 +261,15 @@ pub fn decode_response(section: &[u8]) -> Result<(Option<u16>, Option<u64>)> {
                 {
                     bail!("duplicate status");
                 }
-            } else if index == 4
-                && length
+            } else if index == 4 {
+                if length
                     .replace(crate::http2::status::decimal_value(value, huffman)?)
                     .is_some()
-            {
-                bail!("duplicate content-length");
+                {
+                    bail!("duplicate content-length");
+                }
+            } else if huffman {
+                crate::huffman::validate(value)?;
             }
         } else if first & 0x20 != 0 {
             // Literal field line with a literal name
@@ -285,6 +286,9 @@ pub fn decode_response(section: &[u8]) -> Result<(Option<u16>, Option<u64>)> {
             } else {
                 name == b":status"
             };
+            if name_huffman && !named_status && !named_length {
+                crate::huffman::validate(name)?;
+            }
             let (value, huffman) = read_str(section, &mut pos, 7)?;
             if named_status {
                 if status
@@ -293,12 +297,15 @@ pub fn decode_response(section: &[u8]) -> Result<(Option<u16>, Option<u64>)> {
                 {
                     bail!("duplicate status");
                 }
-            } else if named_length
-                && length
+            } else if named_length {
+                if length
                     .replace(crate::http2::status::decimal_value(value, huffman)?)
                     .is_some()
-            {
-                bail!("duplicate content-length");
+                {
+                    bail!("duplicate content-length");
+                }
+            } else if huffman {
+                crate::huffman::validate(value)?;
             }
         } else {
             // Indexed field line with post-base index: dynamic table only
@@ -311,6 +318,68 @@ pub fn decode_response(section: &[u8]) -> Result<(Option<u16>, Option<u64>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const BAD_HUFFMAN: [&[u8]; 5] = [b"\xff\xff\xff\xff", b"\x18", b"\x1f\xff", b"\xff", b"\xfe"];
+
+    #[test]
+    fn ignored_static_name_values_reject_invalid_huffman() {
+        for bad in BAD_HUFFMAN {
+            let mut bytes = vec![0, 0, 0xd9, 0x56]; // server: literal
+            encode_str(&mut bytes, 7, 0x80, bad);
+            assert!(decode_response(&bytes).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn ignored_literal_names_reject_invalid_huffman() {
+        for bad in BAD_HUFFMAN {
+            let mut bytes = vec![0, 0, 0xd9];
+            encode_str(&mut bytes, 3, 0x28, bad);
+            encode_str(&mut bytes, 7, 0, b"opaque");
+            assert!(decode_response(&bytes).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn ignored_literal_values_reject_invalid_huffman() {
+        for bad in BAD_HUFFMAN {
+            for (name, mask) in [(b"x".as_slice(), 0x20), (b"\xf3".as_slice(), 0x28)] {
+                let mut bytes = vec![0, 0, 0xd9];
+                encode_str(&mut bytes, 3, mask, name);
+                encode_str(&mut bytes, 7, 0x80, bad);
+                assert!(decode_response(&bytes).is_err(), "{name:?} {bad:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ignored_valid_huffman_and_raw_octets_keep_metadata() {
+        // Empty, 3-bit padding, byte-aligned, 6-bit padding, and RFC example.
+        for valid in [
+            b"".as_slice(),
+            b"\x1f",
+            b"\xf8",
+            b"\x28\xff",
+            b"\xf1\xe3\xc2\xe5\xf2\x3a\x6b\xa0\xab\x90\xf4\xff",
+        ] {
+            for literal_name in [false, true] {
+                let mut bytes = vec![0, 0, 0xd9, 0x54, 2, b'1', b'3'];
+                if literal_name {
+                    encode_str(&mut bytes, 3, 0x28, b"\xf3"); // x
+                } else {
+                    bytes.push(0x56);
+                }
+                encode_str(&mut bytes, 7, 0x80, valid);
+                assert_eq!(decode_response(&bytes).unwrap(), (Some(200), Some(13)));
+            }
+        }
+        // Huffman validation must not reinterpret uncompressed octets.
+        for raw in BAD_HUFFMAN {
+            let mut bytes = vec![0, 0, 0xd9, 0x56];
+            encode_str(&mut bytes, 7, 0, raw);
+            assert_eq!(decode_response(&bytes).unwrap(), (Some(200), None));
+        }
+    }
 
     fn section(body: &[u8]) -> Vec<u8> {
         let mut v = vec![0x00, 0x00];
@@ -459,14 +528,12 @@ mod tests {
     }
 
     #[test]
-    fn similar_or_invalid_literal_names_are_not_a_status() {
+    fn similar_literal_names_are_not_a_status() {
         for name in [
             &b"\x42\x46\x9b\x51"[..],    // status
             b"\xb9\xb9\x23\x4d\xa8",     // :Status
             b"\xb8\x84\x8d\x36\xff",     // :statu
             b"\xb8\x84\x8d\x36\xa3\xcf", // :statusx
-            b"\xb8\x84\x8d\x36\xa3\xff", // excess padding
-            b"\xb8\x84\x8d\x36\xa2",     // incorrect padding
             b":status",                  // raw name with the Huffman flag
         ] {
             let mut body = Vec::new();
@@ -476,6 +543,15 @@ mod tests {
             assert_eq!(find_status(&section(&body)).unwrap(), None, "{name:?}");
             indexed(&mut body, 28);
             assert_eq!(find_status(&section(&body)).unwrap(), Some(503), "{name:?}");
+        }
+        for invalid in [
+            b"\xb8\x84\x8d\x36\xa3\xff".as_slice(),
+            b"\xb8\x84\x8d\x36\xa2",
+        ] {
+            let mut body = vec![0xd9];
+            encode_str(&mut body, 3, 0x28, invalid);
+            encode_str(&mut body, 7, 0, b"200");
+            assert!(find_status(&section(&body)).is_err(), "{invalid:?}");
         }
         // The same fixed bytes with H=0 are not a :status name either.
         assert_eq!(
@@ -571,11 +647,11 @@ mod tests {
     fn other_fields_are_stepped_over() {
         let mut body = Vec::new();
         literal(&mut body, b"server", b"nginx");
-        // A Huffman-coded value that must not be decoded
+        // Validate this ignored Huffman value without materializing it.
         encode_int(&mut body, 3, 0x20, 4);
         body.extend_from_slice(b"date");
         encode_int(&mut body, 7, 0x80, 3);
-        body.extend_from_slice(&[0xff, 0xff, 0xff]);
+        body.extend_from_slice(&[0x1c, 0x64, 0x7f]); // abc9
         indexed(&mut body, 25);
         assert_eq!(find_status(&section(&body)).unwrap(), Some(200));
     }

@@ -3,6 +3,7 @@ mod dispatch;
 mod http;
 mod http2;
 mod http3;
+mod huffman;
 mod parallel;
 mod quic;
 mod tls;

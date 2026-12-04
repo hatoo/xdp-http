@@ -1,4 +1,4 @@
-//! Validate ignored HPACK strings without materializing their decoded octets.
+//! Validate ignored HPACK/QPACK strings without materializing their decoded octets.
 //!
 //! Symbol identities do not matter here. RFC 7541 Appendix B assigns contiguous
 //! code ranges at each length, so these ranges describe the entire code tree.

@@ -317,7 +317,7 @@ pub fn decode_response(block: &[u8]) -> Result<(Option<u16>, Option<u64>)> {
                 // compare it directly without decoding or allocating a string.
                 let named_status = name == b"\xb8\x84\x8d\x36\xa3";
                 if !named_status && !named_length {
-                    super::huffman::validate(name)?;
+                    crate::huffman::validate(name)?;
                 }
                 named_status
             } else {
@@ -343,7 +343,7 @@ pub fn decode_response(block: &[u8]) -> Result<(Option<u16>, Option<u64>)> {
                 bail!("duplicate content-length");
             }
         } else if huffman {
-            super::huffman::validate(value)?;
+            crate::huffman::validate(value)?;
         }
     }
     Ok((status, length))

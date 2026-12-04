@@ -1,4 +1,4 @@
-"""Independent QPACK fixtures adapted from hatoo/shb C493 (MIT; LICENSE-shb).
+"""Independent QPACK fixtures adapted from hatoo/shb C493 (MIT; see src/http3/LICENSE-shb).
 
 python-hpack validates strings independently of pylsqpack's field-section decoder.
 Constant inputs are checked and cached before serving; this is not a speed fixture.

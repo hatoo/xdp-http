@@ -30,7 +30,8 @@ from h3_server import certificate
 
 def audit(row):
     case = cases()[row['case']]
-    if row['failures'] or not all(row['cleanup'].values()):
+    if row['failures'] or row['cleanup'] != dict(client_reaped=True, communication_joined=True,
+                                                server_closed=True, peers_closed=True):
         raise ValueError('peer/client failure or incomplete cleanup')
     values = {}
     for line in row['stdout'].splitlines():
@@ -56,6 +57,8 @@ def audit(row):
     for i in range(row['workers']):
         if values[f'worker_{i}_completed'] != values[f'worker_{i}_latency_samples']:
             raise ValueError('worker latency samples differ')
+        if int(values[f'worker_{i}_completed']) > int(values[f'worker_{i}_started']):
+            raise ValueError('worker completed more than it started')
     if counts['timeouts'] != (errors if row['case'] == 'stall' else 0):
         raise ValueError('unexpected timeout')
     if row['baseline']:
