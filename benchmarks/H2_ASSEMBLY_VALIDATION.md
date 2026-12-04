@@ -10,10 +10,15 @@ results alone do not establish an end-to-end gain.
 `build_h2_assembly.py` builds exact revisions with Rust 1.100.0, locked dependency
 sets, separate Cargo targets and unchanged release profiles. It freezes executable
 copies, saves SHA256s and patches, and checks each actual fixture with hyper-h2
-and an independent HPACK/frame ledger. The server is pinned hfast `d257e30`
+and an independent HPACK/frame ledger. The server is pinned hfast `8629036`
 (MIT licensed); its runtime changes are generated only in disposable worktrees.
 shb `dc01457` is a fixed, separately reported control. No shared runner changes
 are needed.
+
+The hfast pin is the protected squash merge of original tested `d257e30`, with
+the exact same source tree and H2 file SHA. The original PR branch was removed
+after merging; a clean clone cannot rely on fetching that unreferenced parent.
+All build pins are checked before compiling.
 
 The response fixtures preserve the original 200 status, 13-byte `Hello, World!`
 body, content-length, content-type, DATA/END_STREAM and credit handling:

@@ -50,6 +50,9 @@ def main():
     if not args.fixtures_only:
         configurations += [('xdp-A', 'xdp', BASELINE, None),
                            ('xdp-B', 'xdp', CANDIDATE, None), ('shb', 'shb', SHB, None)]
+    # Validate every exact pin before starting any expensive build.
+    for _, repo, revision, _ in configurations:
+        run(['git', '-C', repos[repo], 'cat-file', '-e', revision + '^{commit}'])
     for name, repo, revision, mode in configurations:
         source = root / ('source-' + name)
         target = root / ('target-' + name)

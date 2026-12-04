@@ -19,7 +19,9 @@ import h2.events
 import h2.settings
 import hpack
 
-HFAST_REV = 'd257e308c2e44ed7d8937ce27dfbdfdc8340512c'
+# Protected squash merge of d257e30; identical tested tree. Pin a reachable
+# default-branch commit so deleting the merged PR branch cannot break clones.
+HFAST_REV = '8629036cb285142d65bb53fffbfbf2853797b75b'
 SOURCE_SHA = '3d827be0d13aa0f79d9fde031e183d4cbc87d3379dc23470f32387ea7b5699ee'
 MODES = ('whole', 'small', 'near-limit', 'alternating')
 BLOCK = b'\x88\x0f\x10\x0atext/plain\x0f\x0d\x02\x31\x33'
