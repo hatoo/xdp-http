@@ -1,0 +1,68 @@
+name: QPACK Huffman and AF_XDP
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  qpack-af-xdp:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install native and independent peer dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libclang-dev libelf-dev zlib1g-dev iproute2 ethtool python3-venv
+          python -m venv .venv
+          .venv/bin/python -m pip install -r scripts/qpack-requirements.txt
+          mkdir -p ci-results
+      - name: Independent oracles and audit regressions
+        run: .venv/bin/python -m unittest discover -s tests -p test_h3_qpack.py -v
+      - name: Identify the fixture revision
+        run: |
+          git rev-parse HEAD > ci-results/revision.txt
+          rustc -Vv > ci-results/rustc.txt
+          uname -a > ci-results/kernel.txt
+          git ls-files 'src/*' 'scripts/*' 'tests/*' Cargo.toml Cargo.lock .github/workflows/qpack.yml | xargs sha256sum > ci-results/sources.txt
+      - name: Independent exact-count QUIC regressions
+        run: |
+          XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" cargo test --locked --release aioquic_qpack_huffman_validation -- --ignored --nocapture 2>&1 | tee ci-results/interop-qpack.log
+      - name: Build and test actual candidate over AF_XDP
+        run: |
+          cargo build --locked --release
+          sha256sum target/release/xdp-http > ci-results/sha256.txt
+          sudo .venv/bin/python scripts/smoke_qpack.py \
+            --binary "$PWD/target/release/xdp-http" --output "$PWD/ci-results/candidate" \
+            2>&1 | tee ci-results/candidate.log
+          sha256sum --check ci-results/sha256.txt
+      - name: Original-client AF_XDP false-success control
+        run: |
+          baseline=ec43cb60d0d064895d816d8f8132dd6de1fc8a5d
+          git fetch --depth=1 origin "$baseline"
+          git worktree add --detach "$RUNNER_TEMP/qpack-baseline" "$baseline"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/qpack-baseline-target" cargo build --locked --release --manifest-path "$RUNNER_TEMP/qpack-baseline/Cargo.toml"
+          printf '%s\n' "$baseline" > ci-results/baseline-revision.txt
+          sha256sum "$RUNNER_TEMP/qpack-baseline-target/release/xdp-http" > ci-results/baseline-sha256.txt
+          sudo .venv/bin/python scripts/smoke_qpack.py --baseline \
+            --binary "$RUNNER_TEMP/qpack-baseline-target/release/xdp-http" \
+            --output "$PWD/ci-results/baseline" 2>&1 | tee ci-results/baseline.log
+          sha256sum --check ci-results/baseline-sha256.txt
+      - name: Preserve wire and accounting evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qpack-${{ github.sha }}
+          path: ci-results/
+          if-no-files-found: warn

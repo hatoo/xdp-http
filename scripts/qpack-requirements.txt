@@ -1,0 +1,3 @@
+-r h3-requirements.txt
+hpack==4.1.0
+pylsqpack==0.3.24
