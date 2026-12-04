@@ -23,10 +23,24 @@ struct Stream {
     body: u64,
     length: Option<u64>,
 }
+#[derive(Default)]
 struct Headers {
-    stream: u32,
-    end: bool,
+    active: Option<(u32, bool)>,
     block: Vec<u8>,
+}
+impl Headers {
+    fn extend(&mut self, bytes: &[u8]) -> Result<()> {
+        let len = self.block.len() + bytes.len();
+        ensure!(len <= MAX_HEADERS, "response headers too large");
+        if len > self.block.capacity() {
+            // Ordinary Vec growth can exceed MAX_HEADERS (e.g. 20 KiB ->
+            // 40 KiB). Bound capacity as well as length before retaining it.
+            let capacity = len.max(self.block.capacity() * 2).min(MAX_HEADERS);
+            self.block.reserve_exact(capacity - self.block.len());
+        }
+        self.block.extend_from_slice(bytes);
+        Ok(())
+    }
 }
 pub struct Client {
     input: Vec<u8>,
@@ -38,7 +52,7 @@ pub struct Client {
     ready: bool,
     settings_ack: bool,
     goaway: bool,
-    headers: Option<Headers>,
+    headers: Headers,
     received: u32,
     table_size: u32,
     table_update: Option<u32>,
@@ -55,7 +69,7 @@ impl Client {
             ready: false,
             settings_ack: false,
             goaway: false,
-            headers: None,
+            headers: Headers::default(),
             received: 0,
             table_size: 4096,
             table_update: None,
@@ -209,7 +223,7 @@ impl Client {
                 break;
             }
             ensure!(
-                self.headers.is_none() || kind == 9,
+                self.headers.active.is_none() || kind == 9,
                 "interleaved header block"
             );
             self.on_frame(
@@ -355,28 +369,28 @@ impl Client {
                 if flags & 4 != 0 {
                     self.complete_headers(id, flags & 1 != 0, block, now, stats, hist)?;
                 } else {
-                    self.headers = Some(Headers {
-                        stream: id,
-                        end: flags & 1 != 0,
-                        block: block.to_vec(),
-                    });
+                    debug_assert!(self.headers.block.is_empty());
+                    self.headers.extend(block)?;
+                    self.headers.active = Some((id, flags & 1 != 0));
                 }
             }
             9 => {
-                let mut h = self
+                let (stream, end) = self
                     .headers
+                    .active
                     .take()
                     .ok_or_else(|| anyhow::anyhow!("unexpected CONTINUATION"))?;
-                ensure!(h.stream == id, "CONTINUATION on wrong stream");
-                ensure!(
-                    h.block.len() + payload.len() <= MAX_HEADERS,
-                    "response headers too large"
-                );
-                h.block.extend_from_slice(payload);
+                ensure!(stream == id, "CONTINUATION on wrong stream");
+                self.headers.extend(payload)?;
                 if flags & 4 != 0 {
-                    self.complete_headers(h.stream, h.end, &h.block, now, stats, hist)?;
+                    let mut block = std::mem::take(&mut self.headers.block);
+                    self.complete_headers(stream, end, &block, now, stats, hist)?;
+                    // Keep one bounded buffer for subsequent fragmented blocks.
+                    // A fatal decode error drops it; the worker discards Client.
+                    block.clear();
+                    self.headers.block = block;
                 } else {
-                    self.headers = Some(h);
+                    self.headers.active = Some((stream, end));
                 }
             }
             3 => {

@@ -33,8 +33,10 @@ class CheckSmokeTests(unittest.TestCase):
             check('/truncated', 1, '')
 
     def test_valid_results(self):
-        for path in ('/', '/chunked', '/close'):
+        for path in ('/', '/chunked', '/close', '/continuation-mixed', '/continuation-trailers'):
             check(path, 0, stats(completed=2, errors=0))
+            with self.assertRaises(ValueError):
+                check(path, 0, stats(completed=1, errors=1))
         for path in ('/truncated', '/reset'):
             check(path, 1, stats())
         check('/stall', 1, stats(timeouts=2))

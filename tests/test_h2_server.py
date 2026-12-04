@@ -11,6 +11,7 @@ import h2.settings
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 from h2_server import CONTINUATION_VALUE, CONTINUATION_BYTES, CONTINUATION_HUFFMAN, FixtureHuffman
 from h2_server import METADATA_PATHS, metadata_response
+from h2_server import ASSEMBLY_PATHS, assembly_response
 from hyperframe.frame import Frame, HeadersFrame, ContinuationFrame, DataFrame
 
 
@@ -19,6 +20,49 @@ HEADERS = [(':status', '200'), ('content-length', '13'),
 
 
 class FixtureEncodingTests(unittest.TestCase):
+    def test_assembly_phases_and_alternating_sizes_decode_independently(self):
+        for path in ASSEMBLY_PATHS:
+            client = h2.connection.H2Connection()
+            client.initiate_connection()
+            client.update_settings({h2.settings.SettingCodes.HEADER_TABLE_SIZE: 0})
+            server = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=False))
+            server.encoder.huffman_coder = FixtureHuffman(server.encoder.huffman_coder)
+            server.initiate_connection()
+            server.receive_data(client.data_to_send())
+            client.receive_data(server.data_to_send())
+            for sid in range(1, 65, 2):
+                client.send_headers(sid, [(':method', 'GET'), (':scheme', 'http'),
+                                         (':authority', 'localhost'), (':path', path)], end_stream=True)
+                server.receive_data(client.data_to_send())
+                self.assertTrue(assembly_response(server, sid, path))
+                output = server.data_to_send()
+                wire = memoryview(output)
+                blocks, block, continuations = [], b'', 0
+                while wire:
+                    frame, size = Frame.parse_frame_header(wire[:9])
+                    frame.parse_body(wire[9:9 + size])
+                    wire = wire[9 + size:]
+                    if isinstance(frame, (HeadersFrame, ContinuationFrame)):
+                        block += frame.data
+                        continuations += isinstance(frame, ContinuationFrame)
+                        if 'END_HEADERS' in frame.flags:
+                            self.assertLessEqual(len(block), 32768)
+                            blocks.append(hpack.Decoder().decode(block))
+                            block = b''
+                self.assertFalse(block)
+                large = ('x-fixture', CONTINUATION_VALUE)
+                normal = [(':status', '200'), ('content-length', '13')]
+                if path == '/continuation-trailers':
+                    self.assertEqual(blocks, [[(':status', '103'), large], normal + [large], [large]])
+                    self.assertEqual(continuations, 3)
+                else:
+                    self.assertEqual(blocks, [normal + ([large] if sid % 4 == 1 else [])])
+                    self.assertEqual(continuations, int(sid % 4 == 1))
+                events = client.receive_data(output)
+                self.assertEqual(sum(isinstance(e, h2.events.StreamEnded) for e in events), 1)
+                self.assertEqual(b''.join(e.data for e in events if isinstance(e, h2.events.DataReceived)),
+                                 b'hello world!!')
+
     def test_metadata_fixture_wire_is_independently_decodable(self):
         for path in METADATA_PATHS:
             client = h2.connection.H2Connection()

@@ -31,6 +31,27 @@ METADATA_PATHS = (
     '/length-mixed', '/valid-204', '/valid-304',
 )
 
+ASSEMBLY_PATHS = ('/continuation-mixed', '/continuation-trailers')
+
+
+def assembly_response(conn, sid, path):
+    """Exercise retained assembly across sizes, streams and response phases."""
+    if path not in ASSEMBLY_PATHS:
+        return False
+    large = ('x-fixture', CONTINUATION_VALUE)
+    headers = [(':status', '200'), ('content-length', '13')]
+    if path == '/continuation-trailers':
+        conn.send_headers(sid, [(':status', '103'), large])
+        headers.append(large)
+    elif sid % 4 == 1:
+        headers.append(large)
+    conn.send_headers(sid, headers)
+    conn.send_data(sid, b'hello world!!', pad_length=2,
+                   end_stream=path == '/continuation-mixed')
+    if path == '/continuation-trailers':
+        conn.send_headers(sid, [large], end_stream=True)
+    return True
+
 
 def metadata_response(conn, sid, path):
     """Use independent hyper-h2/HPACK framing, including deliberately bad fields."""
@@ -71,6 +92,8 @@ class Handler(socketserver.BaseRequestHandler):
                         path = dict(event.headers)[':path']
                         sid = event.stream_id
                         if metadata_response(conn, sid, path):
+                            continue
+                        if assembly_response(conn, sid, path):
                             continue
                         if path == '/stall':
                             continue

@@ -1,5 +1,6 @@
 use super::*;
 
+mod assembly;
 mod metadata;
 
 fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
@@ -462,6 +463,8 @@ fn hyper_h2_interoperability() {
         "/length-mixed",
         "/valid-204",
         "/valid-304",
+        "/continuation-mixed",
+        "/continuation-trailers",
     ] {
         let mut socket = TcpStream::connect(format!("127.0.0.1:{}", port.trim())).unwrap();
         socket.set_nonblocking(true).unwrap();
@@ -470,6 +473,11 @@ fn hyper_h2_interoperability() {
         let mut stats = Stats::default();
         let mut hist = Histogram::new(3).unwrap();
         let block = hpack::encode_request("GET", "http", "localhost", path, &[], 0);
+        let requests = if path.starts_with("/continuation-") {
+            32
+        } else {
+            4
+        };
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
             let now = Instant::now();
@@ -481,8 +489,9 @@ fn hyper_h2_interoperability() {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                 Err(e) => panic!("{e}"),
             }
-            if stats.started == 0 {
-                c.start(&block, 4, now, &mut stats);
+            if stats.started < requests {
+                let limit = 4.min(c.active() + (requests - stats.started) as usize);
+                c.start(&block, limit, now, &mut stats);
             }
             c.expire(now, Duration::from_secs(2), &mut stats);
             if !c.output().is_empty() {
@@ -493,12 +502,12 @@ fn hyper_h2_interoperability() {
                     Err(e) => panic!("{e}"),
                 }
             }
-            if stats.started > 0 && c.active() == 0 {
+            if stats.started == requests && c.active() == 0 {
                 break;
             }
             std::thread::yield_now();
         }
-        assert_eq!(stats.started, 4, "{path}");
+        assert_eq!(stats.started, requests, "{path}");
         if path == "/length-mixed" {
             assert_eq!((stats.completed, stats.errors, stats.timeouts), (2, 2, 0));
         } else if [
@@ -519,7 +528,7 @@ fn hyper_h2_interoperability() {
                 "{path}"
             );
         } else {
-            assert_eq!((stats.completed, stats.errors), (4, 0), "{path}");
+            assert_eq!((stats.completed, stats.errors), (requests, 0), "{path}");
         }
         assert_eq!(
             hist.len(),

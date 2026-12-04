@@ -42,7 +42,7 @@ if [[ $# == 0 ]]; then
     if [[ ${XDP_HTTP_H2:-0} == 1 ]]; then
         paths=(/ /interim /continuation /trailers /large /truncated /reset /stall
             /length-103 /length-204 /length-trailer /length-continuation
-            /length-mixed /valid-204 /valid-304)
+            /length-mixed /valid-204 /valid-304 /continuation-mixed /continuation-trailers)
         "$fixture_python" -c 'import h2' || {
             echo 'Install scripts/h2-requirements.txt and set XDP_HTTP_H2_PYTHON' >&2
             exit 1
@@ -69,7 +69,7 @@ if [[ $# != 2 || $1 != --case ]]; then
 fi
 path=$2
 case "$path" in
-    /|/chunked|/close|/interim|/continuation|/trailers|/large|/valid-204|/valid-304|/length-mixed) connections=4 ;;
+    /|/chunked|/close|/interim|/continuation|/trailers|/large|/valid-204|/valid-304|/length-mixed|/continuation-mixed|/continuation-trailers) connections=4 ;;
     /truncated|/reset|/stall|/length-103|/length-204|/length-trailer|/length-continuation) connections=2 ;;
     *) echo "Unknown test case: $path" >&2; exit 2 ;;
 esac
