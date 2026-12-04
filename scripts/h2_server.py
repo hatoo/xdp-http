@@ -6,6 +6,7 @@ import h2.config
 import h2.connection
 import h2.events
 import hpack
+from h2_huffman import huffman_response
 
 
 CONTINUATION_VALUE = '0123456789abcdef' * 1600
@@ -66,10 +67,15 @@ class Handler(socketserver.BaseRequestHandler):
         try:
             self.request.sendall(conn.data_to_send())
             while data := self.request.recv(65536):
+                injected = bytearray()
                 for event in conn.receive_data(data):
                     if isinstance(event, h2.events.RequestReceived):
                         path = dict(event.headers)[':path']
                         sid = event.stream_id
+                        response = huffman_response(conn, sid, path)
+                        if response is not None:
+                            injected.extend(response)
+                            continue
                         if metadata_response(conn, sid, path):
                             continue
                         if path == '/stall':
@@ -111,7 +117,7 @@ class Handler(socketserver.BaseRequestHandler):
                         progressed = True
                     if not progressed:
                         break
-                output = conn.data_to_send()
+                output = injected + conn.data_to_send()
                 if output:
                     self.request.sendall(output)
         except (OSError, h2.exceptions.H2Error):

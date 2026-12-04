@@ -1,5 +1,6 @@
 use super::*;
 
+mod huffman;
 mod metadata;
 
 fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
