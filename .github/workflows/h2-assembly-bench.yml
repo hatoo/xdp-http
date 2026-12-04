@@ -1,0 +1,50 @@
+name: H2 assembly validation C488
+
+on:
+  push:
+    branches: [codex/bench-h2-assembly-c488-20261204]
+
+permissions:
+  contents: read
+
+jobs:
+  own-baseline:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install build and independent peer dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libclang-dev libelf-dev zlib1g-dev iproute2 ethtool time
+          python -m venv .venv
+          .venv/bin/python -m pip install -r scripts/h2-requirements.txt
+      - name: Accounting and independent frame failure controls
+        run: .venv/bin/python -m unittest discover -s benchmarks -p 'test_h2_assembly.py' -v
+      - name: Build isolated immutable binaries and check actual fixture peers
+        run: |
+          .venv/bin/python benchmarks/build_h2_assembly.py --workspace "$RUNNER_TEMP/c488-build" --xdp-repository "$PWD"
+          git rev-parse HEAD > "$RUNNER_TEMP/c488-build/evidence/harness-revision.txt"
+      - name: Hosted own-baseline controls and paired measurements
+        run: |
+          sudo .venv/bin/python benchmarks/h2_assembly_bench.py \
+            --baseline "$RUNNER_TEMP/c488-build/bin/xdp-A" \
+            --candidate "$RUNNER_TEMP/c488-build/bin/xdp-B" \
+            --shb "$RUNNER_TEMP/c488-build/bin/shb" \
+            --server-dir "$RUNNER_TEMP/c488-build/bin" \
+            --output "$RUNNER_TEMP/c488-measurements" --duration 5
+      - name: Preserve exact sources, fixtures, controls and all rejected trials
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: h2-assembly-c488-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/c488-build/evidence/
+            ${{ runner.temp }}/c488-measurements/
+          if-no-files-found: error
