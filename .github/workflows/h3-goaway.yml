@@ -47,8 +47,16 @@ jobs:
             --binary "$PWD/target/release/xdp-http" --output "$PWD/ci-results/current" \
             2>&1 | tee ci-results/current.log
           sha256sum --check ci-results/current-sha256.txt
-      - name: Qualify the frozen C501 baseline and experimental runtime
+      - name: Qualify both C501 variants with the pinned lifecycle repair
         run: |
+          # Both historical variants have the final-service receiver lifetime
+          # bug. Apply the SAME explicit repair, leaving their GOAWAY algorithm
+          # difference intact. These are repaired controls, not the old binaries.
+          repair=afaca0c9844b4ca799c972a74675dfc658c68be2
+          git fetch --depth=2 origin "$repair"
+          git diff "$repair^" "$repair" -- src/parallel.rs src/main.rs src/http3/mod.rs > ci-results/lifecycle-repair.patch
+          printf '%s\n' "$repair" > ci-results/lifecycle-repair-revision.txt
+          sha256sum ci-results/lifecycle-repair.patch > ci-results/lifecycle-repair-sha256.txt
           for variant in baseline experimental; do
             if [ "$variant" = baseline ]; then
               revision=99e2161023d143bf28954c6fe039be9ab3e1f851
@@ -57,6 +65,14 @@ jobs:
             fi
             git fetch --depth=1 origin "$revision"
             git worktree add --detach "$RUNNER_TEMP/goaway-$variant" "$revision"
+            git -C "$RUNNER_TEMP/goaway-$variant" apply --check "$PWD/ci-results/lifecycle-repair.patch"
+            git -C "$RUNNER_TEMP/goaway-$variant" apply "$PWD/ci-results/lifecycle-repair.patch"
+            git -C "$RUNNER_TEMP/goaway-$variant" diff --binary > "ci-results/$variant-applied.patch"
+            (
+              cd "$RUNNER_TEMP/goaway-$variant"
+              git ls-files 'src/*' Cargo.toml Cargo.lock | xargs sha256sum
+            ) > "ci-results/$variant-sources.txt"
+            CARGO_TARGET_DIR="$RUNNER_TEMP/goaway-$variant-target" cargo test --locked --release --manifest-path "$RUNNER_TEMP/goaway-$variant/Cargo.toml" parallel::tests -- --nocapture 2>&1 | tee "ci-results/$variant-lifecycle-tests.log"
             CARGO_TARGET_DIR="$RUNNER_TEMP/goaway-$variant-target" cargo build --locked --release --manifest-path "$RUNNER_TEMP/goaway-$variant/Cargo.toml"
             printf '%s\n' "$revision" > "ci-results/$variant-revision.txt"
             sha256sum "$RUNNER_TEMP/goaway-$variant-target/release/xdp-http" > "ci-results/$variant-sha256.txt"
