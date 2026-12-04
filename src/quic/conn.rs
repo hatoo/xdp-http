@@ -2524,6 +2524,10 @@ impl Connection {
             .map(|close| (close.code, close.app))
     }
 
+    pub(crate) fn test_pending_resets(&self) -> &[(u64, u64, u64)] {
+        &self.reset_pending
+    }
+
     pub(crate) fn test_buffered_request(&self, id: u64) -> Option<(&[u8], bool)> {
         let pair = self.streams.get(self.stream_index(id)?)?.as_ref()?;
         pair.send

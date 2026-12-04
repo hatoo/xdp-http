@@ -132,9 +132,10 @@ impl Client {
         }
         // Handle GOAWAY before completing any streams from the same datagram.
         if let Some(last) = self.goaway {
-            let ids: Vec<_> = self.requests.range(last..).map(|(&id, _)| id).collect();
-            for id in ids {
-                self.requests.remove(&id);
+            // Extract the inclusive suffix in stream order without allocating
+            // rejected IDs or searching the tree again for each cancellation.
+            for (id, request) in self.requests.extract_if(last.., |_, _| true) {
+                drop(request);
                 stats.errors += 1;
                 self.quic.retire(id, proto::H3_REQUEST_CANCELLED);
             }

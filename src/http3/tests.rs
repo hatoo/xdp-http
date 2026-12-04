@@ -1,6 +1,8 @@
 use super::*;
 mod critical;
 mod critical_wire;
+mod goaway;
+mod goaway_wire;
 mod qpack_accounting;
 mod qpack_wire;
 mod uni_credit;
