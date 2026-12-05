@@ -30,18 +30,28 @@ successful retirement. A lost close can still require normal QUIC idle cleanup.
 The peer's JSONL is a **queued-work ledger**, not proof of response delivery.
 `scripts/smoke_quinn_goaway.py` reconciles every admitted/batched/retired connection
 with the actual client's starts, completions, latency samples, intentional
-cancellations, exact response/control bytes, and zero unexpected errors or dispatch drops. A partial
-batch, incomplete handshake, refusal, missing ledger entry, or timeout fails
+cancellations, response/control bytes, and zero unexpected errors or dispatch drops. A partial
+batch, refusal, missing ledger entry, or timeout fails
 qualification; failures remain in the output. The runner records CPU time,
 placement including SMT, queue count, offloads, and both binary SHA256 values.
 It gives each trial a fresh network namespace and runs 1/2-worker cases.
+
+A duration can end during a replacement handshake before any request starts.
+These terminal connections have separate zero-request ledger entries, bounded
+by the worker count. The peer must observe transport APPLICATION_ERROR before
+1-RTT or H3_NO_ERROR after it. They earn no samples and cannot absorb a partial
+batch or client connect error. Every started request must still reconcile with
+a full batch. Completed batches have exact response/control byte totals; any
+SETTINGS bytes consumed on a connected zero-request terminal are reported
+separately and bounded by that peer's recorded three-byte prelude.
 
 The separate aioquic oracle reads every accepted body and FIN, independently
 decodes QPACK with pylsqpack, verifies the exact GOAWAY cutoff, and rejects any
 response on a cancelled stream. Its full wire buffers are not enabled during
 native trials. The custom client's opt-in UDP test exercises three reconnects
 at 8/512/4096 streams for each mode against a two-connection peer bound, requiring
-all three normal closes. The existing small sparse, repeated/lowered,
+all three normal closes. Twelve additional zero-request UDP probes cover both
+terminal-close phases. The existing small sparse, repeated/lowered,
 partial, 32 KiB, reset, and timeout GOAWAY suites remain enabled separately.
 
 ```sh

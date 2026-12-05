@@ -31,11 +31,24 @@ def audit(stdout, events, streams, mode, workers):
     if summary['refused'] or summary['failed'] or not 0 < summary['peak_live'] <= config['max_live']:
         raise ValueError('peer refused/failed work or exceeded its bound')
     phases = {}
+    unstarted = []
     for event in events[1:-1]:
         name, ident = event['event'], event['id']
-        if name not in ('admitted', 'batch', 'retired'):
+        if name not in ('admitted', 'batch', 'retired', 'unstarted'):
             raise ValueError('incomplete or unknown peer work')
         history = phases.setdefault(ident, [])
+        if name == 'unstarted':
+            if history != ['admitted'] or event['requests'] != 0:
+                raise ValueError('unstarted connection contains request work')
+            handshake = (event['phase'], event['control_bytes'], event['transport_close'], event['application_close']) == (
+                'handshake', 0, 12, None)
+            connected = (event['phase'] == 'connected' and event['control_bytes'] in (0, 3)
+                         and event['transport_close'] is None and event['application_close'] == 0x100)
+            if not (handshake or connected):
+                raise ValueError('unstarted connection lacks a normal duration-end close')
+            history.append(name)
+            unstarted.append(event)
+            continue
         if name != ('admitted', 'batch', 'retired')[min(len(history), 2)] or len(history) == 3:
             raise ValueError('duplicate or unordered connection ledger')
         history.append(name)
@@ -45,10 +58,12 @@ def audit(stdout, events, streams, mode, workers):
                 event['requests'], event['accepted'], event['cancelled'], event['cutoff'], event['response_bytes']) != (
                 streams, accepted, streams-accepted, accepted*4, accepted*24):
             raise ValueError('wrong batch ledger')
-    if (set(phases) != set(range(summary['admitted'])) or not phases
-            or any(h != ['admitted', 'batch', 'retired'] for h in phases.values())):
+    if (set(phases) != set(range(summary['admitted'])) or len(unstarted) > workers
+            or any(h not in (['admitted', 'batch', 'retired'], ['admitted', 'unstarted']) for h in phases.values())):
         raise ValueError('missing connection or final drain ledger')
-    connections = len(phases)
+    connections = len(phases) - len(unstarted)
+    if connections < workers:
+        raise ValueError('missing completed connection per worker')
     expected = dict(threads=workers, started=connections*streams, completed=connections*accepted,
                     latency_samples=connections*accepted, request_errors=connections*(streams-accepted),
                     timeouts=0, connect_errors=0, dispatch_drops=0,
@@ -60,9 +75,11 @@ def audit(stdout, events, streams, mode, workers):
         if started == 0 or started % streams or counts[f'worker_{worker}_completed'] != started//streams*accepted:
             raise ValueError('incomplete or inconsistent per-worker batches')
     control_bytes = 9 if accepted*4 >= 16384 else 7
-    if counts['response_bytes'] != connections*(accepted*24+control_bytes):
+    terminal_bytes = counts['response_bytes'] - connections*(accepted*24+control_bytes)
+    if not 0 <= terminal_bytes <= sum(e['control_bytes'] for e in unstarted) or terminal_bytes % 3:
         raise ValueError('incorrect exact response/control byte accounting')
-    return counts | dict(peer_connections=connections, goaway_cancellations=expected['request_errors'])
+    return counts | dict(peer_connections=connections, unstarted_connections=len(unstarted),
+                         unstarted_control_bytes=terminal_bytes, goaway_cancellations=expected['request_errors'])
 
 
 def digest(path):

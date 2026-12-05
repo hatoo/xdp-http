@@ -148,6 +148,87 @@ fn quinn_goaway_timing_accounting() {
                     stats.errors
                 );
             }
+            // A duration can end before a new connection starts requests.
+            // Qualify both the pre-1RTT transport close and the established
+            // H3_NO_ERROR case independently of any completed batch.
+            for connected in [false, true] {
+                let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+                socket.connect(&address).unwrap();
+                socket.set_nonblocking(true).unwrap();
+                let mut client = Client::new(
+                    crate::tls::config(b"h3", true).unwrap(),
+                    "localhost",
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+                let mut stats = Stats::default();
+                let mut histogram = Histogram::new(3).unwrap();
+                let mut buffer = [0; 65536];
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let now = Instant::now();
+                    assert!(now < deadline, "terminal connection did not establish");
+                    while let Ok(n) = socket.recv(&mut buffer) {
+                        client.receive(&mut buffer[..n], now).unwrap();
+                    }
+                    client
+                        .poll(
+                            now,
+                            false,
+                            b"",
+                            parallel,
+                            Duration::from_secs(5),
+                            &mut stats,
+                            &mut histogram,
+                        )
+                        .unwrap();
+                    for _ in 0..32 {
+                        client.transmit(now).unwrap();
+                        if client.pending.is_empty() {
+                            break;
+                        }
+                        socket.send(&client.pending).unwrap();
+                        client.pending.clear();
+                    }
+                    if !connected || client.quic.connected() {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+                assert_eq!(
+                    (
+                        stats.started,
+                        stats.completed,
+                        stats.errors,
+                        histogram.len()
+                    ),
+                    (0, 0, 0, 0)
+                );
+                client.close();
+                client.pending.clear();
+                client.transmit(Instant::now()).unwrap();
+                assert!(!client.pending.is_empty());
+                socket.send(&client.pending).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    let count = fs::read_to_string(&events)
+                        .unwrap()
+                        .lines()
+                        .filter(|line| line.contains("\"event\":\"unstarted\""))
+                        .count();
+                    if count == 1 + usize::from(connected) {
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "missing explicit terminal ledger"
+                    );
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                println!(
+                    "streams={parallel} mode={mode} terminal_connected={connected} started=0 samples=0"
+                );
+            }
             fs::write(&peer.stop, b"").unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
@@ -157,7 +238,8 @@ fn quinn_goaway_timing_accounting() {
                         fs::read_to_string(&events)
                             .unwrap()
                             .lines()
-                            .filter(|line| line.contains("\"application_close\":256"))
+                            .filter(|line| line.contains("\"event\":\"retired\"")
+                                && line.contains("\"application_close\":256"))
                             .count(),
                         3
                     );

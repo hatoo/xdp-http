@@ -75,6 +75,39 @@ class LedgerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.run_audit(fields=self.fields | dict(response_bytes=6152))
 
+    def terminal(self, **changes):
+        events = copy.deepcopy(self.events)
+        event = dict(event='unstarted', id=1, phase='handshake', requests=0,
+                     control_bytes=0, transport_close=12, application_close=None) | changes
+        events[-1]['admitted'] = 2
+        events[-1:-1] = [dict(event='admitted', id=1), event]
+        return events
+
+    def test_terminal_handshake_is_explicit_and_has_no_requests(self):
+        counts = self.run_audit(events=self.terminal())
+        self.assertEqual((counts['unstarted_connections'], counts['started']), (1, 512))
+        for extra in (dict(requests=1), dict(transport_close=2), dict(control_bytes=3)):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.run_audit(events=self.terminal(**extra))
+
+    def test_unstarted_bound_and_client_errors_remain_strict(self):
+        events = self.terminal()
+        events[-1]['admitted'] = 3
+        events[-1:-1] = [dict(event='admitted', id=2), events[-2] | dict(id=2)]
+        with self.assertRaises(ValueError):
+            self.run_audit(events=events)
+        with self.assertRaises(ValueError):
+            self.run_audit(events=self.terminal(), fields=self.fields | dict(connect_errors=1))
+
+    def test_connected_terminal_control_bytes_are_explicit(self):
+        events = self.terminal(phase='connected', control_bytes=3, transport_close=None, application_close=256)
+        for extra in (0, 3):
+            counts = self.run_audit(events=events, fields=self.fields | dict(response_bytes=6151+extra))
+            self.assertEqual(counts['unstarted_control_bytes'], extra)
+        for extra in (1, 6):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.run_audit(events=events, fields=self.fields | dict(response_bytes=6151+extra))
+
 
 if __name__ == '__main__':
     unittest.main()

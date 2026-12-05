@@ -66,21 +66,55 @@ fn goaway(cutoff: u32) -> Vec<u8> {
 }
 
 async fn serve(incoming: quinn::Incoming, id: u64, args: Arc<Args>, log: Log) -> Result<()> {
-    let connection = incoming.await.context("handshake")?;
+    let connection = match incoming.await {
+        Ok(connection) => connection,
+        Err(quinn::ConnectionError::ConnectionClosed(close))
+            if close.error_code == quinn::TransportErrorCode::APPLICATION_ERROR =>
+        {
+            // A duration-end application close uses transport code 0xc before
+            // 1-RTT (RFC 9000 10.2.3). No request could have been accepted.
+            record(
+                &log,
+                &format!(
+                    "{{\"event\":\"unstarted\",\"id\":{id},\"phase\":\"handshake\",\"requests\":0,\"control_bytes\":0,\"transport_close\":12,\"application_close\":null}}"
+                ),
+            )?;
+            return Ok(());
+        }
+        Err(quinn::ConnectionError::ApplicationClosed(close))
+            if close.error_code.into_inner() == 0x100 =>
+        {
+            record(
+                &log,
+                &format!(
+                    "{{\"event\":\"unstarted\",\"id\":{id},\"phase\":\"connected\",\"requests\":0,\"control_bytes\":0,\"transport_close\":null,\"application_close\":256}}"
+                ),
+            )?;
+            return Ok(());
+        }
+        Err(error) => return Err(error).context("handshake"),
+    };
     // Do not replenish request credit after finishing the accepted prefix.
     // The initial advertised credit still permits exactly one full window.
     connection.set_max_concurrent_bi_streams(0_u32.into());
-    let mut control = connection.open_uni().await?;
-    control.set_priority(i32::MAX)?;
-    control.write_all(&[0, 4, 0]).await?;
+    let mut control = None;
+    let mut control_bytes = 0;
+    let mut requests_seen = 0;
     let mut replies = Vec::with_capacity(args.streams as usize);
     let accepted = match args.mode {
         Mode::Half => args.streams / 2,
         Mode::Empty => args.streams,
     };
     let batch = async {
+        let stream = connection.open_uni().await?;
+        stream.set_priority(i32::MAX)?;
+        control = Some(stream);
+        let control = control.as_mut().unwrap();
+        control.write_all(&[0, 4, 0]).await?;
+        control_bytes = 3;
         for index in 0..args.streams {
             let (send, mut receive) = connection.accept_bi().await?;
+            requests_seen += 1;
             ensure!(
                 u64::from(send.id()) == u64::from(index) * 4,
                 "unexpected stream ID"
@@ -100,11 +134,23 @@ async fn serve(incoming: quinn::Incoming, id: u64, args: Arc<Args>, log: Log) ->
     };
     let result = tokio::time::timeout(Duration::from_secs(15), batch).await;
     if !matches!(&result, Ok(Ok(()))) {
+        if requests_seen == 0
+            && matches!(connection.close_reason(), Some(quinn::ConnectionError::ApplicationClosed(close))
+                if close.error_code.into_inner() == 0x100)
+        {
+            record(
+                &log,
+                &format!(
+                    "{{\"event\":\"unstarted\",\"id\":{id},\"phase\":\"connected\",\"requests\":0,\"control_bytes\":{control_bytes},\"transport_close\":null,\"application_close\":256}}"
+                ),
+            )?;
+            return Ok(());
+        }
         record(
             &log,
             &format!(
                 "{{\"event\":\"partial\",\"id\":{id},\"requests\":{}}}",
-                replies.len()
+                requests_seen
             ),
         )?;
         result.context("batch deadline")??;
