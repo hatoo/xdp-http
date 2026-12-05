@@ -1,6 +1,7 @@
 use super::*;
 mod critical;
 mod critical_wire;
+mod final_close;
 mod goaway_peer;
 mod goaway_timing;
 mod qpack_accounting;

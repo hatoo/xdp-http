@@ -78,12 +78,10 @@ impl XdpDevice {
             .map_or((0, 0), |d| (d.forwarded, d.dropped))
     }
 
-    pub fn close_observer(&self) -> (usize, usize, usize) {
-        (
-            self.free_tx.len(),
-            self.pending_tx.len(),
-            FRAMES / 2 - self.free_tx.len() - self.pending_tx.len(),
-        )
+    /// Every TX frame has returned through the completion ring. Pending and
+    /// kernel-owned frames remain unavailable until service consumes completion.
+    pub fn tx_idle(&self) -> bool {
+        self.free_tx.len() == FRAMES / 2
     }
 
     pub fn service(&mut self) -> Result<()> {

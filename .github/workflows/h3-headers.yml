@@ -30,7 +30,7 @@ jobs:
           python -m venv .venv
           .venv/bin/python -m pip install -r scripts/qpack-requirements.txt
           mkdir -p ci-results
-      - name: Freeze observed client and independent peer
+      - name: Freeze candidate and independent peer
         run: |
           git rev-parse HEAD > ci-results/revision.txt
           rustc -Vv > ci-results/rustc.txt
@@ -49,6 +49,8 @@ jobs:
         run: |
           sudo .venv/bin/python scripts/smoke_h3_headers.py --binary "$PWD/target/release/xdp-http" \
             --peer "$PWD/target/release/examples/h3-header-peer" --output "$PWD/ci-results/candidate"
+      - name: Verify frozen binaries
+        run: sha256sum --check ci-results/binaries.txt
       - name: Preserve all evidence including failed trials
         if: always()
         uses: actions/upload-artifact@v4

@@ -222,6 +222,10 @@ impl Client {
     }
     pub fn close(&mut self) {
         self.quic.close(proto::H3_NO_ERROR, b"benchmark complete");
+        if self.quic.has_pending_close() {
+            // A buffered application packet must not hide the new close.
+            self.pending.clear();
+        }
     }
 }
 
@@ -380,40 +384,43 @@ pub fn run_worker(
         }
         std::hint::spin_loop();
     }
-    // Best-effort application close; don't wait for a peer after draining.
-    let mut close_observer = Vec::new();
+    // One smoltcp poll emits at most one datagram per UDP socket. Drain the
+    // existing queue to make room, then drain the closes and TX completions.
+    // Bound local flushing; no peer response or close acknowledgement is needed.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let service = |device: &mut crate::device::XdpDevice| {
+        device.service()?;
+        Ok(device.tx_idle())
+    };
+    flush_udp(
+        &mut iface,
+        &mut device,
+        &mut sockets,
+        epoch,
+        deadline,
+        service,
+    )?;
     for (c, client) in connections.iter().zip(&mut clients) {
         if let Some(client) = client {
-            let pending_before = client.pending.len();
             client.close();
             client.transmit(Instant::now())?;
             let socket = sockets.get_mut::<udp::Socket>(c.handle);
-            let queued_before = socket.send_queue();
-            let sent = if !client.pending.is_empty() {
-                Some(socket.send_slice(&client.pending, remote))
-            } else {
-                None
-            };
-            close_observer.push((
-                c.port,
-                pending_before,
-                client.pending.len(),
-                client.quic.has_pending_close(),
-                queued_before,
-                sent,
-            ));
+            if !client.pending.is_empty() {
+                socket
+                    .send_slice(&client.pending, remote)
+                    .map_err(|e| anyhow::anyhow!("UDP final close: {e:?}"))?;
+                client.pending.clear();
+            }
         }
     }
-    let tx_before = device.close_observer();
-    iface.poll(crate::net_time(epoch), &mut device, &mut sockets);
-    device.service()?;
-    let tx_after = device.close_observer();
-    for (c, row) in connections.iter().zip(close_observer) {
-        eprintln!(
-            "C508_CLOSE worker={id} state={row:?} udp_after={} tx_before={tx_before:?} tx_after={tx_after:?}",
-            sockets.get::<udp::Socket>(c.handle).send_queue()
-        );
-    }
+    flush_udp(
+        &mut iface,
+        &mut device,
+        &mut sockets,
+        epoch,
+        deadline,
+        service,
+    )?;
     completion.finish();
     let (forwarded, dropped) = device.dispatch_stats();
     Ok(crate::Report {
@@ -423,6 +430,34 @@ pub fn run_worker(
         forwarded,
         dropped,
     })
+}
+
+/// Flush only local UDP and device queues, preserving device ownership until
+/// completion. The callback services the device and reports whether TX is idle.
+fn flush_udp<D: smoltcp::phy::Device>(
+    iface: &mut smoltcp::iface::Interface,
+    device: &mut D,
+    sockets: &mut smoltcp::iface::SocketSet<'_>,
+    epoch: Instant,
+    deadline: Instant,
+    mut service: impl FnMut(&mut D) -> Result<bool>,
+) -> Result<()> {
+    loop {
+        service(device)?;
+        iface.poll(crate::net_time(epoch), device, sockets);
+        let idle = service(device)?;
+        let queued = sockets.iter().any(
+            |(_, socket)| matches!(socket, smoltcp::socket::Socket::Udp(s) if s.send_queue() != 0),
+        );
+        if !queued && idle {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "HTTP/3 final UDP flush timed out"
+        );
+        std::thread::yield_now();
+    }
 }
 
 #[cfg(test)]
