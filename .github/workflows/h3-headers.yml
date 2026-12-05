@@ -1,0 +1,74 @@
+name: Persistent Huffman headers and AF_XDP
+
+on:
+  push:
+    paths: ['src/**', 'Cargo.*', 'examples/h3-header-peer.rs', 'scripts/**', 'tests/test_h3_header_wire.py', 'benchmarks/h3_headers_compare.py', '.github/workflows/h3-headers.yml']
+  pull_request:
+    paths: ['src/**', 'Cargo.*', 'examples/h3-header-peer.rs', 'scripts/**', 'tests/test_h3_header_wire.py', 'benchmarks/h3_headers_compare.py', '.github/workflows/h3-headers.yml']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  h3-headers:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install native and independent oracle dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libclang-dev libelf-dev zlib1g-dev iproute2 ethtool python3-venv
+          python -m venv .venv
+          .venv/bin/python -m pip install -r scripts/qpack-requirements.txt
+          mkdir -p ci-results
+      - name: Freeze candidate, baseline and independent peer before trials
+        run: |
+          baseline=8204fd253e288c910f60180392df519d464f37dc
+          git rev-parse HEAD > ci-results/revision.txt
+          rustc -Vv > ci-results/rustc.txt
+          uname -a > ci-results/kernel.txt
+          git ls-files 'src/*' 'scripts/*' 'examples/*' 'tests/*' Cargo.toml Cargo.lock .github/workflows/h3-headers.yml | xargs sha256sum > ci-results/sources.txt
+          cargo build --locked --release --bin xdp-http --example h3-header-peer
+          git fetch --depth=1 origin "$baseline"
+          git worktree add --detach "$RUNNER_TEMP/headers-baseline" "$baseline"
+          CARGO_TARGET_DIR="$RUNNER_TEMP/headers-baseline-target" cargo build --locked --release --manifest-path "$RUNNER_TEMP/headers-baseline/Cargo.toml"
+          printf '%s\n' "$baseline" > ci-results/baseline-revision.txt
+          sha256sum target/release/xdp-http target/release/examples/h3-header-peer "$RUNNER_TEMP/headers-baseline-target/release/xdp-http" > ci-results/binaries.txt
+      - name: Independent full-wire and false-success oracles
+        run: |
+          .venv/bin/python -m unittest discover -s tests -p test_h3_header_wire.py -v
+          python -m unittest discover -s scripts -p test_h3_headers.py -v
+          python -m unittest discover -s benchmarks -p test_h3_headers_compare.py -v
+          for case in static short h4k h16k raw16k; do
+            .venv/bin/python scripts/h3_header_wire.py --peer "$PWD/target/release/examples/h3-header-peer" \
+              --case "$case" --output "$PWD/ci-results/oracle-$case"
+          done
+      - name: Exact candidate and own-baseline AF_XDP final drains
+        run: |
+          sudo .venv/bin/python scripts/smoke_h3_headers.py --binary "$PWD/target/release/xdp-http" \
+            --peer "$PWD/target/release/examples/h3-header-peer" --output "$PWD/ci-results/candidate"
+          sudo .venv/bin/python scripts/smoke_h3_headers.py --binary "$RUNNER_TEMP/headers-baseline-target/release/xdp-http" \
+            --peer "$PWD/target/release/examples/h3-header-peer" --output "$PWD/ci-results/baseline"
+      - name: Saturation gate and alternating confirmation
+        run: |
+          sudo .venv/bin/python benchmarks/h3_headers_compare.py \
+            --baseline "$RUNNER_TEMP/headers-baseline-target/release/xdp-http" \
+            --candidate "$PWD/target/release/xdp-http" --peer "$PWD/target/release/examples/h3-header-peer" \
+            --output "$PWD/ci-results/performance"
+          sha256sum --check ci-results/binaries.txt
+      - name: Preserve all evidence including failed trials
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: h3-headers-${{ github.sha }}
+          path: ci-results/
+          if-no-files-found: warn
