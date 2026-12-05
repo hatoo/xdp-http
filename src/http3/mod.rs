@@ -381,18 +381,39 @@ pub fn run_worker(
         std::hint::spin_loop();
     }
     // Best-effort application close; don't wait for a peer after draining.
+    let mut close_observer = Vec::new();
     for (c, client) in connections.iter().zip(&mut clients) {
         if let Some(client) = client {
+            let pending_before = client.pending.len();
             client.close();
             client.transmit(Instant::now())?;
             let socket = sockets.get_mut::<udp::Socket>(c.handle);
-            if !client.pending.is_empty() {
-                let _ = socket.send_slice(&client.pending, remote);
-            }
+            let queued_before = socket.send_queue();
+            let sent = if !client.pending.is_empty() {
+                Some(socket.send_slice(&client.pending, remote))
+            } else {
+                None
+            };
+            close_observer.push((
+                c.port,
+                pending_before,
+                client.pending.len(),
+                client.quic.has_pending_close(),
+                queued_before,
+                sent,
+            ));
         }
     }
+    let tx_before = device.close_observer();
     iface.poll(crate::net_time(epoch), &mut device, &mut sockets);
     device.service()?;
+    let tx_after = device.close_observer();
+    for (c, row) in connections.iter().zip(close_observer) {
+        eprintln!(
+            "C508_CLOSE worker={id} state={row:?} udp_after={} tx_before={tx_before:?} tx_after={tx_after:?}",
+            sockets.get::<udp::Socket>(c.handle).send_queue()
+        );
+    }
     completion.finish();
     let (forwarded, dropped) = device.dispatch_stats();
     Ok(crate::Report {

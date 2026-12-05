@@ -78,6 +78,14 @@ impl XdpDevice {
             .map_or((0, 0), |d| (d.forwarded, d.dropped))
     }
 
+    pub fn close_observer(&self) -> (usize, usize, usize) {
+        (
+            self.free_tx.len(),
+            self.pending_tx.len(),
+            FRAMES / 2 - self.free_tx.len() - self.pending_tx.len(),
+        )
+    }
+
     pub fn service(&mut self) -> Result<()> {
         // SAFETY: scratch only receives descriptors from our UMEM. Only completed
         // TX frames return to free_tx; submitted frames are not accessed meanwhile.
