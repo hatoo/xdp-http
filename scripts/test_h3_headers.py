@@ -1,8 +1,12 @@
 """The duration/FIN audit must reject incomplete work and false samples."""
 import copy
+import json
+from pathlib import Path
+import tempfile
 import unittest
+from unittest.mock import patch
 
-from smoke_h3_headers import audit
+from smoke_h3_headers import audit, main
 
 
 class LedgerTests(unittest.TestCase):
@@ -74,6 +78,19 @@ class LedgerTests(unittest.TestCase):
         counts['response_bytes'] += 24
         with self.assertRaises(ValueError):
             self.check(counts=counts)
+
+    def test_suite_retains_failures_and_checks_every_case(self):
+        with tempfile.TemporaryDirectory() as directory:
+            binary = Path(directory) / 'binary'
+            binary.touch()
+            output = Path(directory) / 'results'
+            with patch('sys.argv', ['smoke', '--binary', str(binary), '--peer', str(binary),
+                                    '--output', str(output)]), patch('smoke_h3_headers.subprocess.run') as run:
+                run.side_effect = [type('Exit', (), {'returncode': int(i == 0)})() for i in range(10)]
+                self.assertEqual(main(), 1)
+                self.assertEqual(run.call_count, 10)
+            self.assertEqual(json.loads((output/'suite.json').read_text()),
+                             dict(failed=[dict(workers=1, case='static', exit=1)]))
 
 
 if __name__ == '__main__':

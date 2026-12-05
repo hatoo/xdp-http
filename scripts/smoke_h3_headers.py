@@ -192,15 +192,19 @@ def main():
     if args.client_cpus or args.peer_cpus:
         parser.error('explicit placement requires a single --case')
     args.output.mkdir(parents=True, exist_ok=False)
+    failed = []
     for workers in (1, 2):
         for case in CASES:
-            subprocess.run(['unshare', '--net', sys.executable, str(Path(__file__).resolve()),
-                            '--binary', str(args.binary), '--peer', str(args.peer),
-                            '--output', str(args.output / f'w{workers}-{case}'),
-                            '--workers', str(workers), '--streams', str(args.streams),
-                            '--connections', str(args.connections), '--case', case,
-                            '--duration', str(args.duration)], check=True)
-    return 0
+            result = subprocess.run(['unshare', '--net', sys.executable, str(Path(__file__).resolve()),
+                                     '--binary', str(args.binary), '--peer', str(args.peer),
+                                     '--output', str(args.output / f'w{workers}-{case}'),
+                                     '--workers', str(workers), '--streams', str(args.streams),
+                                     '--connections', str(args.connections), '--case', case,
+                                     '--duration', str(args.duration)], check=False)
+            if result.returncode:
+                failed.append(dict(workers=workers, case=case, exit=result.returncode))
+    (args.output / 'suite.json').write_text(json.dumps(dict(failed=failed), indent=2)+'\n')
+    return int(bool(failed))
 
 
 if __name__ == '__main__':

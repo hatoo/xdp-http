@@ -52,10 +52,13 @@ jobs:
             .venv/bin/python scripts/h3_header_wire.py --peer "$PWD/target/release/examples/h3-header-peer" \
               --case "$case" --output "$PWD/ci-results/oracle-$case"
           done
-      - name: Exact candidate and own-baseline AF_XDP final drains
+      - name: Exact candidate AF_XDP final drains
         run: |
           sudo .venv/bin/python scripts/smoke_h3_headers.py --binary "$PWD/target/release/xdp-http" \
             --peer "$PWD/target/release/examples/h3-header-peer" --output "$PWD/ci-results/candidate"
+      - name: Exact own-baseline AF_XDP final drains
+        if: ${{ !cancelled() }}
+        run: |
           sudo .venv/bin/python scripts/smoke_h3_headers.py --binary "$RUNNER_TEMP/headers-baseline-target/release/xdp-http" \
             --peer "$PWD/target/release/examples/h3-header-peer" --output "$PWD/ci-results/baseline"
       - name: Saturation gate and alternating confirmation
