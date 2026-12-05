@@ -64,11 +64,40 @@ client workers share one CPU; this is explicitly recorded. Network logs record
 veth queue counts and offload settings. These cases use generic/SKB XDP and
 copy mode, with no physical-NIC or hardware-zero-copy claim.
 
+### Worker shutdown regression
+
+Default-branch run [47335072266](https://github.com/hatoo/xdp-http/actions/runs/47335072266)
+exposed a dispatch drop in the original C501 baseline's two-worker sparse case:
+18 starts, 6 samples, 12 intended cancellations and no unexpected request or
+connection errors, but one dispatch drop. Batching the fixture's small responses
+did not eliminate the underlying receiver lifetime race.
+
+Workers previously waited for all requests to finish, then independently ran
+their last interface/device service. A faster worker could destroy its dispatch
+receiver while another worker still forwarded packets during that final
+service. `Completion::finish` now keeps every receiver alive until all workers
+finish servicing. H1/H2 and H3 call it after their final service and before
+reading dispatch statistics or dropping the device. It adds one shutdown phase;
+request/sample accounting, drop counters, bounded queues and UMEM ownership
+are unchanged. Error and panic paths release waiters rather than deadlocking.
+
+A synchronized regression forwards a UDP packet after all requests drain,
+checks that the receiver remains alive and receives the packet, and rejects a
+version with the final wait removed. Additional tests cover an error or panic
+during final service and repeated completion marking. This is a correctness
+repair, with no throughput improvement claimed.
+
 The installed development runner cannot select this peer. Do not change its
 configuration or substitute a smoke run against a different binary. The
-`H3 GOAWAY accounting and AF_XDP` workflow runs the current revision and the
-immutable C501 baseline `99e2161` and experimental runtime `f03c3cb`, each with
-a separate build target and 18 native cases. Passing this gate does not accept
+`H3 GOAWAY accounting and AF_XDP` workflow runs the current revision and both
+C501 source variants (`99e2161` baseline and `f03c3cb` experimental), each with
+a separate build target and 18 native cases. Both historical variants receive
+the identical, pinned lifecycle repair from commit `afaca0c9844b4ca799c972a74675dfc658c68be2`.
+These are **repaired controls**, not the original immutable binaries. Artifacts
+record the base and repair revisions, patch digest, exact applied diff, source
+hashes, new lifecycle test results, and executable hashes. The old revisions
+and failed default-run evidence remain available. No drop allowance or
+accounting assertion has been relaxed. Passing this gate does not accept
 the experimental optimization. It still needs an affected own-baseline native
 performance comparison, alternating trials, independent confirmation, fixed
 peer/CPU/workload settings, and complete accounting without this fixture's
