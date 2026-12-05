@@ -1,0 +1,155 @@
+//! Opt-in qualification of the exact example peer through the custom client.
+use super::*;
+
+#[test]
+#[ignore = "requires XDP_HTTP_GOAWAY_PEER and XDP_HTTP_GOAWAY_RESULTS"]
+fn quinn_goaway_timing_accounting() {
+    use std::{fs, net::UdpSocket, path::PathBuf, process::Command};
+    struct Peer {
+        child: std::process::Child,
+        stop: PathBuf,
+    }
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            let _ = fs::write(&self.stop, b"");
+            if self.child.try_wait().ok().flatten().is_none() {
+                let _ = self.child.kill();
+            }
+            let _ = self.child.wait();
+        }
+    }
+    let binary = std::env::var("XDP_HTTP_GOAWAY_PEER").unwrap();
+    let root = PathBuf::from(std::env::var("XDP_HTTP_GOAWAY_RESULTS").unwrap());
+    fs::create_dir(&root).unwrap();
+    for parallel in [8_usize, 512, 4096] {
+        for mode in ["half", "empty"] {
+            let out = root.join(format!("{parallel}-{mode}"));
+            fs::create_dir(&out).unwrap();
+            let ready = out.join("ready");
+            let stop = out.join("stop");
+            let events = out.join("events.jsonl");
+            let mut peer = Peer {
+                child: Command::new(&binary)
+                    .args(["--streams", &parallel.to_string(), "--mode", mode])
+                    .arg("--ready")
+                    .arg(&ready)
+                    .arg("--events")
+                    .arg(&events)
+                    .arg("--stop")
+                    .arg(&stop)
+                    .spawn()
+                    .unwrap(),
+                stop,
+            };
+            let start = Instant::now();
+            let address = loop {
+                assert!(start.elapsed() < Duration::from_secs(10));
+                assert!(peer.child.try_wait().unwrap().is_none());
+                if let Ok(value) = fs::read_to_string(&ready)
+                    && !value.trim().is_empty()
+                {
+                    break value.trim().to_owned();
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            // Three distinct connections qualify retirement and reconnection.
+            for iteration in 0..3 {
+                let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+                socket.connect(&address).unwrap();
+                socket.set_nonblocking(true).unwrap();
+                let mut client = Client::new(
+                    crate::tls::config(b"h3", true).unwrap(),
+                    "localhost",
+                    Duration::from_secs(10),
+                )
+                .unwrap();
+                let request = proto::request_bytes(
+                    &qpack::encode_request("GET", "https", "localhost", "/", &[], 0),
+                    b"",
+                );
+                let mut stats = Stats::default();
+                let mut histogram = Histogram::new(3).unwrap();
+                let mut buffer = [0; 65536];
+                let deadline = Instant::now() + Duration::from_secs(15);
+                loop {
+                    let now = Instant::now();
+                    assert!(now < deadline, "{parallel}/{mode}: {stats:?}");
+                    for _ in 0..256 {
+                        match socket.recv(&mut buffer) {
+                            Ok(n) => client.receive(&mut buffer[..n], now).unwrap(),
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                            Err(e) => panic!("receive: {e}"),
+                        }
+                    }
+                    let active = client
+                        .poll(
+                            now,
+                            true,
+                            &request,
+                            parallel,
+                            Duration::from_secs(10),
+                            &mut stats,
+                            &mut histogram,
+                        )
+                        .unwrap();
+                    // Match run_worker: do not flush packets after poll returns false.
+                    if !active {
+                        break;
+                    }
+                    for _ in 0..32 {
+                        client.transmit(now).unwrap();
+                        if client.pending.is_empty() {
+                            break;
+                        }
+                        assert_eq!(socket.send(&client.pending).unwrap(), client.pending.len());
+                        client.pending.clear();
+                    }
+                    std::thread::yield_now();
+                }
+                let accepted = (if mode == "half" {
+                    parallel / 2
+                } else {
+                    parallel
+                }) as u64;
+                assert_eq!(
+                    (
+                        stats.started,
+                        stats.completed,
+                        stats.errors,
+                        stats.timeouts,
+                        stats.connect_errors,
+                        histogram.len()
+                    ),
+                    (
+                        parallel as u64,
+                        accepted,
+                        parallel as u64 - accepted,
+                        0,
+                        0,
+                        accepted
+                    )
+                );
+                assert_eq!(stats.statuses[2], accepted);
+                assert_eq!(client.active(), 0);
+                assert_eq!(client.goaway, Some(accepted * 4));
+                assert!(stats.bytes >= accepted * 24);
+                println!(
+                    "streams={parallel} mode={mode} iteration={iteration} started={} samples={} cancelled={}",
+                    stats.started,
+                    histogram.len(),
+                    stats.errors
+                );
+            }
+            fs::write(&peer.stop, b"").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                if let Some(status) = peer.child.try_wait().unwrap() {
+                    assert!(status.success(), "peer failed: {}", events.display());
+                    break;
+                }
+                assert!(Instant::now() < deadline, "peer shutdown timed out");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
