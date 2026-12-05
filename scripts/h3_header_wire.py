@@ -240,5 +240,3 @@ if __name__ == '__main__':
     args.peer = args.peer.resolve(strict=True)
     args.output = args.output.resolve()
     run_oracle(args)
-
-
