@@ -39,6 +39,8 @@ def audit(stdout, events, streams, mode, workers):
         if name != ('admitted', 'batch', 'retired')[min(len(history), 2)] or len(history) == 3:
             raise ValueError('duplicate or unordered connection ledger')
         history.append(name)
+        if name == 'retired' and (event['idle'] or event.get('application_close') != 0x100):
+            raise ValueError('connection did not retire with H3_NO_ERROR')
         if name == 'batch' and (
                 event['requests'], event['accepted'], event['cancelled'], event['cutoff'], event['response_bytes']) != (
                 streams, accepted, streams-accepted, accepted*4, accepted*24):
@@ -53,8 +55,13 @@ def audit(stdout, events, streams, mode, workers):
                     status_2xx=connections*accepted, status_3xx=0, status_4xx=0, status_5xx=0)
     if any(counts[k] != v for k, v in expected.items()):
         raise ValueError(f'client and peer ledgers differ: {counts}; expected {expected}')
-    if counts['response_bytes'] < connections*accepted*24:
-        raise ValueError('missing response byte accounting')
+    for worker in range(workers):
+        started = counts[f'worker_{worker}_started']
+        if started == 0 or started % streams or counts[f'worker_{worker}_completed'] != started//streams*accepted:
+            raise ValueError('incomplete or inconsistent per-worker batches')
+    control_bytes = 9 if accepted*4 >= 16384 else 7
+    if counts['response_bytes'] != connections*(accepted*24+control_bytes):
+        raise ValueError('incorrect exact response/control byte accounting')
     return counts | dict(peer_connections=connections, goaway_cancellations=expected['request_errors'])
 
 

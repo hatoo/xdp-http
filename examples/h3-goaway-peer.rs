@@ -123,10 +123,16 @@ async fn serve(incoming: quinn::Incoming, id: u64, args: Arc<Args>, log: Log) ->
     // here would inject FIN/RESET into the workload. A drained xdp client can
     // retire without a final ACK, so ACKs cannot be used as completion counts.
     let reason = connection.closed().await;
+    let application_close = match &reason {
+        quinn::ConnectionError::ApplicationClosed(close) => {
+            close.error_code.into_inner().to_string()
+        }
+        _ => "null".into(),
+    };
     record(
         &log,
         &format!(
-            "{{\"event\":\"retired\",\"id\":{id},\"idle\":{}}}",
+            "{{\"event\":\"retired\",\"id\":{id},\"idle\":{},\"application_close\":{application_close}}}",
             matches!(reason, quinn::ConnectionError::TimedOut)
         ),
     )?;

@@ -334,6 +334,12 @@ pub fn run_worker(
                 Ok(true)
             })();
             if !matches!(result, Ok(true)) {
+                if matches!(result, Ok(false)) {
+                    // GOAWAY has drained every accepted response. Retiring the
+                    // socket without a close leaves the peer holding the old
+                    // connection until its idle timeout on every reconnect.
+                    client.close();
+                }
                 if let Err(ref e) = result {
                     if client.active() == 0 {
                         stats.connect_errors += 1;

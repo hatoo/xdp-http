@@ -1,8 +1,8 @@
 # Bounded GOAWAY peer
 
 `cargo build --locked --release --example h3-goaway-peer` builds an independent
-Quinn peer for the C501 ordered-cancellation experiment. Production protocol
-code is unchanged. Its fixed request is `GET https://localhost/`, with a 13-byte
+Quinn peer for the C501 ordered-cancellation experiment. Its fixed request is
+`GET https://localhost/`, with a 13-byte
 response, no added headers, and one complete 512- or 4096-stream window per
 connection. `half` rejects exactly the upper half; `empty` sends GOAWAY above
 every request and rejects none. The latter is an empty-suffix control, not a
@@ -17,10 +17,20 @@ RESET when the batch is queued. Idle retirement bounds connections whose client
 does not send a final close or ACK. The live-task limit is explicit: reaching it
 refuses admission and invalidates the trial. It does not silently drop work.
 
+Qualification exposed a client lifecycle defect: normal GOAWAY retirement
+dropped the UDP socket without sending a QUIC close. Both initial native runs
+exhausted the 256-connection peer bound and then failed with connect errors.
+The client now queues H3_NO_ERROR after every accepted response drains and uses
+the existing best-effort close flush before dropping that socket. No request,
+latency, dispatch or cancellation accounting changes. The bound and three-second
+idle timeout remain unchanged. The runner requires an independently observed
+H3_NO_ERROR for each completed connection; idle expiration does not count as a
+successful retirement. A lost close can still require normal QUIC idle cleanup.
+
 The peer's JSONL is a **queued-work ledger**, not proof of response delivery.
 `scripts/smoke_quinn_goaway.py` reconciles every admitted/batched/retired connection
 with the actual client's starts, completions, latency samples, intentional
-cancellations, bytes, and zero unexpected errors or dispatch drops. A partial
+cancellations, exact response/control bytes, and zero unexpected errors or dispatch drops. A partial
 batch, incomplete handshake, refusal, missing ledger entry, or timeout fails
 qualification; failures remain in the output. The runner records CPU time,
 placement including SMT, queue count, offloads, and both binary SHA256 values.
@@ -30,7 +40,8 @@ The separate aioquic oracle reads every accepted body and FIN, independently
 decodes QPACK with pylsqpack, verifies the exact GOAWAY cutoff, and rejects any
 response on a cancelled stream. Its full wire buffers are not enabled during
 native trials. The custom client's opt-in UDP test exercises three reconnects
-at 8/512/4096 streams for each mode. The existing small sparse, repeated/lowered,
+at 8/512/4096 streams for each mode against a two-connection peer bound, requiring
+all three normal closes. The existing small sparse, repeated/lowered,
 partial, 32 KiB, reset, and timeout GOAWAY suites remain enabled separately.
 
 ```sh

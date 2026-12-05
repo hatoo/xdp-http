@@ -31,6 +31,7 @@ fn quinn_goaway_timing_accounting() {
             let mut peer = Peer {
                 child: Command::new(&binary)
                     .args(["--streams", &parallel.to_string(), "--mode", mode])
+                    .args(["--max-live", "2"])
                     .arg("--ready")
                     .arg(&ready)
                     .arg("--events")
@@ -92,8 +93,15 @@ fn quinn_goaway_timing_accounting() {
                             &mut histogram,
                         )
                         .unwrap();
-                    // Match run_worker: do not flush packets after poll returns false.
+                    // Match normal run_worker retirement after the accepted
+                    // responses drain. The two-connection peer bound catches
+                    // silent socket disposal on the third reconnect.
                     if !active {
+                        client.close();
+                        client.pending.clear();
+                        client.transmit(now).unwrap();
+                        assert!(!client.pending.is_empty());
+                        assert_eq!(socket.send(&client.pending).unwrap(), client.pending.len());
                         break;
                     }
                     for _ in 0..32 {
@@ -145,6 +153,14 @@ fn quinn_goaway_timing_accounting() {
             loop {
                 if let Some(status) = peer.child.try_wait().unwrap() {
                     assert!(status.success(), "peer failed: {}", events.display());
+                    assert_eq!(
+                        fs::read_to_string(&events)
+                            .unwrap()
+                            .lines()
+                            .filter(|line| line.contains("\"application_close\":256"))
+                            .count(),
+                        3
+                    );
                     break;
                 }
                 assert!(Instant::now() < deadline, "peer shutdown timed out");

@@ -15,7 +15,7 @@ class LedgerTests(unittest.TestCase):
                        dict(event='admitted', id=0),
                        dict(event='batch', id=0, requests=512, accepted=256, cancelled=256,
                             cutoff=1024, response_bytes=6144),
-                       dict(event='retired', id=0, idle=True),
+                       dict(event='retired', id=0, idle=False, application_close=0x100),
                        dict(event='summary', admitted=1, refused=0, failed=0, peak_live=1)]
 
     def run_audit(self, events=None, fields=None):
@@ -63,6 +63,17 @@ class LedgerTests(unittest.TestCase):
             events[-1][key] = value
             with self.subTest(key=key), self.assertRaises(ValueError):
                 self.run_audit(events=events)
+
+    def test_idle_or_incorrect_close_is_not_retirement(self):
+        for extra in (dict(idle=True), dict(application_close=None), dict(application_close=0)):
+            events = copy.deepcopy(self.events)
+            events[3].update(extra)
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.run_audit(events=events)
+
+    def test_extra_response_bytes_are_not_ignored(self):
+        with self.assertRaises(ValueError):
+            self.run_audit(fields=self.fields | dict(response_bytes=6152))
 
 
 if __name__ == '__main__':
