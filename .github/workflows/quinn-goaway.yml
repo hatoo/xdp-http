@@ -1,0 +1,90 @@
+name: Bounded Quinn GOAWAY peer and AF_XDP
+
+on:
+  push:
+    paths: ['src/**', 'Cargo.*', 'examples/h3-goaway-peer.rs', 'scripts/**', 'tests/test_quinn_goaway_wire.py', '.github/workflows/quinn-goaway.yml']
+  pull_request:
+    paths: ['src/**', 'Cargo.*', 'examples/h3-goaway-peer.rs', 'scripts/**', 'tests/test_quinn_goaway_wire.py', '.github/workflows/quinn-goaway.yml']
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash --noprofile --norc -euo pipefail {0}
+
+jobs:
+  quinn-goaway:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install native and independent oracle dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libclang-dev libelf-dev zlib1g-dev iproute2 ethtool python3-venv
+          python -m venv .venv
+          .venv/bin/python -m pip install -r scripts/qpack-requirements.txt
+          mkdir -p ci-results
+      - name: Identify sources and qualify the independent peer
+        run: |
+          git rev-parse HEAD > ci-results/revision.txt
+          rustc -Vv > ci-results/rustc.txt
+          uname -a > ci-results/kernel.txt
+          git ls-files 'src/*' 'scripts/*' 'examples/*' 'tests/*' Cargo.toml Cargo.lock .github/workflows/quinn-goaway.yml | xargs sha256sum > ci-results/sources.txt
+          cargo build --locked --release --example h3-goaway-peer
+          sha256sum target/release/examples/h3-goaway-peer > ci-results/peer-sha256.txt
+          cargo test --locked --release --example h3-goaway-peer
+          .venv/bin/python -m unittest discover -s tests -p test_quinn_goaway_wire.py -v
+          python -m unittest discover -s scripts -p test_quinn_goaway.py -v
+          for streams in 8 512 4096; do
+            for mode in half empty; do
+              .venv/bin/python scripts/quinn_goaway_oracle.py --peer "$PWD/target/release/examples/h3-goaway-peer" \
+                --streams "$streams" --mode "$mode" --output "$PWD/ci-results/oracle-$streams-$mode"
+            done
+          done
+      - name: Qualify the current client over UDP and AF_XDP
+        run: |
+          XDP_HTTP_GOAWAY_PEER="$PWD/target/release/examples/h3-goaway-peer" \
+            XDP_HTTP_GOAWAY_RESULTS="$PWD/ci-results/current-udp" \
+            cargo test --locked --release quinn_goaway_timing_accounting -- --ignored --nocapture 2>&1 | tee ci-results/current-udp.log
+          cargo build --locked --release
+          sha256sum target/release/xdp-http > ci-results/current-sha256.txt
+          sudo python scripts/smoke_quinn_goaway.py --binary "$PWD/target/release/xdp-http" \
+            --peer "$PWD/target/release/examples/h3-goaway-peer" --output "$PWD/ci-results/current-af-xdp"
+          sha256sum --check ci-results/current-sha256.txt
+      - name: Qualify C501 with the same repaired lifecycle and peer
+        run: |
+          candidate=f03c3cb469c54821cd8787d5570c3295289f0e92
+          git fetch --depth=2 origin "$candidate"
+          git diff "$candidate^" "$candidate" -- src/http3/mod.rs > ci-results/c501-algorithm.patch
+          git worktree add --detach "$RUNNER_TEMP/goaway-c501" HEAD
+          git -C "$RUNNER_TEMP/goaway-c501" apply --check "$PWD/ci-results/c501-algorithm.patch"
+          git -C "$RUNNER_TEMP/goaway-c501" apply "$PWD/ci-results/c501-algorithm.patch"
+          git -C "$RUNNER_TEMP/goaway-c501" diff --binary > ci-results/c501-applied.patch
+          (
+            cd "$RUNNER_TEMP/goaway-c501"
+            git ls-files 'src/*' Cargo.toml Cargo.lock | xargs sha256sum
+          ) > ci-results/c501-sources.txt
+          XDP_HTTP_GOAWAY_PEER="$PWD/target/release/examples/h3-goaway-peer" \
+            XDP_HTTP_GOAWAY_RESULTS="$PWD/ci-results/c501-udp" \
+            CARGO_TARGET_DIR="$RUNNER_TEMP/goaway-c501-target" \
+            cargo test --locked --release --manifest-path "$RUNNER_TEMP/goaway-c501/Cargo.toml" \
+            quinn_goaway_timing_accounting -- --ignored --nocapture 2>&1 | tee ci-results/c501-udp.log
+          CARGO_TARGET_DIR="$RUNNER_TEMP/goaway-c501-target" cargo build --locked --release --manifest-path "$RUNNER_TEMP/goaway-c501/Cargo.toml"
+          sha256sum "$RUNNER_TEMP/goaway-c501-target/release/xdp-http" > ci-results/c501-sha256.txt
+          sudo python scripts/smoke_quinn_goaway.py --binary "$RUNNER_TEMP/goaway-c501-target/release/xdp-http" \
+            --peer "$PWD/target/release/examples/h3-goaway-peer" --output "$PWD/ci-results/c501-af-xdp"
+          sha256sum --check ci-results/c501-sha256.txt
+          sha256sum --check ci-results/peer-sha256.txt
+      - name: Preserve all ledgers including failed qualification
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: quinn-goaway-${{ github.sha }}
+          path: ci-results/
+          if-no-files-found: warn

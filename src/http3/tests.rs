@@ -2,6 +2,7 @@ use super::*;
 mod critical;
 mod critical_wire;
 mod goaway_peer;
+mod goaway_timing;
 mod qpack_accounting;
 mod qpack_wire;
 mod uni_credit;
