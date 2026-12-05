@@ -78,6 +78,12 @@ impl XdpDevice {
             .map_or((0, 0), |d| (d.forwarded, d.dropped))
     }
 
+    /// Every TX frame has returned through the completion ring. Pending and
+    /// kernel-owned frames remain unavailable until service consumes completion.
+    pub fn tx_idle(&self) -> bool {
+        self.free_tx.len() == FRAMES / 2
+    }
+
     pub fn service(&mut self) -> Result<()> {
         // SAFETY: scratch only receives descriptors from our UMEM. Only completed
         // TX frames return to free_tx; submitted frames are not accessed meanwhile.
