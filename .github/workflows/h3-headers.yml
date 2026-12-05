@@ -55,18 +55,18 @@ jobs:
       - name: Exact candidate AF_XDP final drains
         run: |
           sudo .venv/bin/python scripts/smoke_h3_headers.py --binary "$PWD/target/release/xdp-http" \
-            --peer "$PWD/target/release/examples/h3-header-peer" --output "$PWD/ci-results/candidate"
+            --peer "$PWD/target/release/examples/h3-header-peer" --streams 8 --output "$PWD/ci-results/candidate"
       - name: Exact own-baseline AF_XDP final drains
         if: ${{ !cancelled() }}
         run: |
           sudo .venv/bin/python scripts/smoke_h3_headers.py --binary "$RUNNER_TEMP/headers-baseline-target/release/xdp-http" \
-            --peer "$PWD/target/release/examples/h3-header-peer" --output "$PWD/ci-results/baseline"
+            --peer "$PWD/target/release/examples/h3-header-peer" --streams 8 --output "$PWD/ci-results/baseline"
       - name: Saturation gate and alternating confirmation
         run: |
           sudo .venv/bin/python benchmarks/h3_headers_compare.py \
             --baseline "$RUNNER_TEMP/headers-baseline-target/release/xdp-http" \
             --candidate "$PWD/target/release/xdp-http" --peer "$PWD/target/release/examples/h3-header-peer" \
-            --output "$PWD/ci-results/performance"
+            --streams 8 --output "$PWD/ci-results/performance"
       - name: Verify frozen binaries
         if: ${{ !cancelled() }}
         run: sha256sum --check ci-results/binaries.txt

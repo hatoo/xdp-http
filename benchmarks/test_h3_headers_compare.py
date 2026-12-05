@@ -1,8 +1,9 @@
 """Keep CPU/transport qualification distinct from throughput comparisons."""
 import copy
+import argparse
 import unittest
 
-from h3_headers_compare import saturation, summarize, CASES
+from h3_headers_compare import saturation, stream_count, summarize, CASES
 
 
 class MeasurementTests(unittest.TestCase):
@@ -78,6 +79,13 @@ class MeasurementTests(unittest.TestCase):
         rows[1]['repeat'] = rows[0]['repeat']
         with self.assertRaisesRegex(ValueError, 'repeat identifiers'):
             summarize(rows)
+
+    def test_explicit_stream_count_remains_bounded(self):
+        for value in ('1', '8', '32', '1024'):
+            self.assertEqual(stream_count(value), int(value))
+        for value in ('0', '-1', '1025'):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                stream_count(value)
 
 
 if __name__ == '__main__':

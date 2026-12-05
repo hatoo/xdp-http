@@ -32,6 +32,13 @@ def saturation(row):
     return busy >= .90 and peer <= .75
 
 
+def stream_count(value):
+    count = int(value)
+    if not 1 <= count <= 1024:
+        raise argparse.ArgumentTypeError('streams must be between 1 and 1024')
+    return count
+
+
 def summarize(rows):
     result = {}
     for phase in ('primary', 'confirmation'):
@@ -64,6 +71,8 @@ def main():
     parser.add_argument('--candidate', type=Path, required=True)
     parser.add_argument('--peer', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--streams', type=stream_count, default=32,
+                        help='identical concurrency per connection for both versions (default: 32)')
     args = parser.parse_args()
     args.output = args.output.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
@@ -74,7 +83,7 @@ def main():
         subprocess.run(['unshare', '--net', sys.executable, str(script),
                         '--binary', str(getattr(args, variant).resolve()), '--peer', str(args.peer.resolve()),
                         '--output', str(out), '--case', case, '--duration', str(duration),
-                        '--workers', '1', '--connections', '8', '--streams', '32'], check=True)
+                        '--workers', '1', '--connections', '8', '--streams', str(args.streams)], check=True)
         row = dict(phase=phase, case=case, variant=variant, repeat=repeat,
                    result=json.loads((out/'result.json').read_text()))
         rows.append(row)
@@ -100,6 +109,7 @@ def main():
         summary = summarize(rows)
         decision = dict(decision='REVIEW_REQUIRED' if summary['eligible_for_review'] else 'AWAITING_PERFORMANCE_VALIDATION',
                         summary=summary)
+    decision['streams'] = args.streams
     decision['trials'] = rows
     (args.output/'decision.json').write_text(json.dumps(decision, indent=2)+'\n')
     print(json.dumps({k:v for k,v in decision.items() if k != 'trials'}))
