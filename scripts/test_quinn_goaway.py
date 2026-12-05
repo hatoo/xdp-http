@@ -108,6 +108,16 @@ class LedgerTests(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(ValueError):
                 self.run_audit(events=events, fields=self.fields | dict(response_bytes=6151+extra))
 
+    def test_unfinished_zero_request_handshake_is_not_a_completed_close(self):
+        events = self.terminal(transport_close=None, shutdown=True)
+        counts = self.run_audit(events=events)
+        self.assertEqual((counts['peer_connections'], counts['unstarted_shutdown'], counts['completed']), (1, 1, 256))
+        for extra in (dict(requests=1), dict(control_bytes=1), dict(shutdown=False), dict(transport_close=2)):
+            events = self.terminal(transport_close=None, shutdown=True)
+            events[-2].update(extra)
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.run_audit(events=events)
+
 
 if __name__ == '__main__':
     unittest.main()

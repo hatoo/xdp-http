@@ -229,6 +229,37 @@ fn quinn_goaway_timing_accounting() {
                     "streams={parallel} mode={mode} terminal_connected={connected} started=0 samples=0"
                 );
             }
+            // Force a final incomplete handshake: transmit Initial, but never
+            // receive the server flight or send HTTP work/close. It must remain
+            // explicitly unresolved until the harness stops the peer.
+            let pending_socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            pending_socket.connect(&address).unwrap();
+            let mut pending = Client::new(
+                crate::tls::config(b"h3", true).unwrap(),
+                "localhost",
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            pending.transmit(Instant::now()).unwrap();
+            assert!(!pending.pending.is_empty());
+            pending_socket.send(&pending.pending).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let admissions = fs::read_to_string(&events)
+                    .unwrap()
+                    .lines()
+                    .filter(|line| line.contains("\"event\":\"admitted\""))
+                    .count();
+                if admissions == 6 {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "final handshake was not admitted"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(pending.active(), 0);
             fs::write(&peer.stop, b"").unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             loop {
@@ -242,6 +273,14 @@ fn quinn_goaway_timing_accounting() {
                                 && line.contains("\"application_close\":256"))
                             .count(),
                         3
+                    );
+                    assert_eq!(
+                        fs::read_to_string(&events)
+                            .unwrap()
+                            .lines()
+                            .filter(|line| line.contains("\"shutdown\":true"))
+                            .count(),
+                        1
                     );
                     break;
                 }

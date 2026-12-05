@@ -44,8 +44,12 @@ def audit(stdout, events, streams, mode, workers):
                 'handshake', 0, 12, None)
             connected = (event['phase'] == 'connected' and event['control_bytes'] in (0, 3)
                          and event['transport_close'] is None and event['application_close'] == 0x100)
-            if not (handshake or connected):
-                raise ValueError('unstarted connection lacks a normal duration-end close')
+            shutdown = (event.get('shutdown') is True and event['transport_close'] is None
+                        and event['application_close'] is None and
+                        ((event['phase'] == 'handshake' and event['control_bytes'] == 0)
+                         or (event['phase'] == 'connected' and event['control_bytes'] in (0, 3))))
+            if not (shutdown or (event.get('shutdown', False) is False and (handshake or connected))):
+                raise ValueError('invalid zero-request terminal ledger')
             history.append(name)
             unstarted.append(event)
             continue
@@ -79,6 +83,7 @@ def audit(stdout, events, streams, mode, workers):
     if not 0 <= terminal_bytes <= sum(e['control_bytes'] for e in unstarted) or terminal_bytes % 3:
         raise ValueError('incorrect exact response/control byte accounting')
     return counts | dict(peer_connections=connections, unstarted_connections=len(unstarted),
+                         unstarted_shutdown=sum(e.get('shutdown', False) for e in unstarted),
                          unstarted_control_bytes=terminal_bytes, goaway_cancellations=expected['request_errors'])
 
 

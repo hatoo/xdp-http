@@ -92,6 +92,17 @@ async fn serve(incoming: quinn::Incoming, id: u64, args: Arc<Args>, log: Log) ->
             )?;
             return Ok(());
         }
+        Err(quinn::ConnectionError::LocallyClosed) if args.stop.exists() => {
+            // The harness stopped after the client exited. A final handshake
+            // can still be pending even though no HTTP request was started.
+            record(
+                &log,
+                &format!(
+                    "{{\"event\":\"unstarted\",\"id\":{id},\"phase\":\"handshake\",\"requests\":0,\"control_bytes\":0,\"transport_close\":null,\"application_close\":null,\"shutdown\":true}}"
+                ),
+            )?;
+            return Ok(());
+        }
         Err(error) => return Err(error).context("handshake"),
     };
     // Do not replenish request credit after finishing the accepted prefix.
@@ -134,6 +145,21 @@ async fn serve(incoming: quinn::Incoming, id: u64, args: Arc<Args>, log: Log) ->
     };
     let result = tokio::time::timeout(Duration::from_secs(15), batch).await;
     if !matches!(&result, Ok(Ok(()))) {
+        if requests_seen == 0
+            && args.stop.exists()
+            && matches!(
+                connection.close_reason(),
+                Some(quinn::ConnectionError::LocallyClosed)
+            )
+        {
+            record(
+                &log,
+                &format!(
+                    "{{\"event\":\"unstarted\",\"id\":{id},\"phase\":\"connected\",\"requests\":0,\"control_bytes\":{control_bytes},\"transport_close\":null,\"application_close\":null,\"shutdown\":true}}"
+                ),
+            )?;
+            return Ok(());
+        }
         if requests_seen == 0
             && matches!(connection.close_reason(), Some(quinn::ConnectionError::ApplicationClosed(close))
                 if close.error_code.into_inner() == 0x100)

@@ -38,8 +38,11 @@ It gives each trial a fresh network namespace and runs 1/2-worker cases.
 
 A duration can end during a replacement handshake before any request starts.
 These terminal connections have separate zero-request ledger entries, bounded
-by the worker count. The peer must observe transport APPLICATION_ERROR before
-1-RTT or H3_NO_ERROR after it. They earn no samples and cannot absorb a partial
+by the worker count. They record transport APPLICATION_ERROR before 1-RTT,
+H3_NO_ERROR after it, or a still-unfinished handshake/connection when the harness
+stops the peer after the client exits. The latter is reported as
+`unstarted_shutdown`, never as an observed normal close. No idle expiry or
+other transport error is accepted. These entries earn no samples and cannot absorb a partial
 batch or client connect error. Every started request must still reconcile with
 a full batch. Completed batches have exact response/control byte totals; any
 SETTINGS bytes consumed on a connected zero-request terminal are reported
@@ -50,8 +53,9 @@ decodes QPACK with pylsqpack, verifies the exact GOAWAY cutoff, and rejects any
 response on a cancelled stream. Its full wire buffers are not enabled during
 native trials. The custom client's opt-in UDP test exercises three reconnects
 at 8/512/4096 streams for each mode against a two-connection peer bound, requiring
-all three normal closes. Twelve additional zero-request UDP probes cover both
-terminal-close phases. The existing small sparse, repeated/lowered,
+all three normal closes. Eighteen additional zero-request UDP probes cover both
+terminal-close phases and deliberately unfinished handshakes at shutdown.
+The existing small sparse, repeated/lowered,
 partial, 32 KiB, reset, and timeout GOAWAY suites remain enabled separately.
 
 ```sh
