@@ -16,6 +16,7 @@ import time
 
 from check_latency_samples import check
 from smoke_h1_wire import cpu_layout
+from loss_diagnostics import deltas, snapshot, xdp_statistics
 
 CASES = ('static', 'short', 'h4k', 'h16k', 'raw16k')
 
@@ -126,9 +127,15 @@ def run_case(args):
                         raise ValueError('peer startup failed')
                     time.sleep(.01)
                 before = thread_ticks(peer.pid)
+                if args.loss_diagnostics:
+                    row['network_before'] = snapshot()
                 start = time.monotonic()
                 with (args.output / 'client.stdout').open('x') as stdout, (args.output / 'client.stderr').open('x') as stderr:
+                    client_env = os.environ.copy()
+                    if args.loss_diagnostics:
+                        client_env['XDP_HTTP_LOSS_DIAGNOSTICS'] = '1'
                     client = subprocess.Popen(measured(client_command, 'client'), stdout=stdout, stderr=stderr,
+                                              env=client_env,
                                               start_new_session=True)
                     try:
                         client.wait(timeout=args.duration + 30)
@@ -143,6 +150,8 @@ def run_case(args):
                 row['client_exit'] = client.returncode
                 # Let the peer observe the normal close before stopping its endpoint.
                 time.sleep(.1)
+                if args.loss_diagnostics:
+                    row['network_after_client'] = snapshot()
             finally:
                 stop.touch(exist_ok=False)
                 try:
@@ -152,6 +161,11 @@ def run_case(args):
                     peer.wait()
                     raise
             row['peer_exit'] = peer.returncode
+        if args.loss_diagnostics:
+            row['network_after_peer'] = snapshot()
+            row['network_delta'] = deltas(row['network_before'], row['network_after_client'])
+            row['xdp_statistics'] = xdp_statistics((args.output/'client.stderr').read_text(), args.workers)
+            row['diagnostic_only'] = True
         if client.returncode or peer.returncode:
             raise ValueError('client or peer process failed')
         stdout = (args.output / 'client.stdout').read_text()
@@ -182,6 +196,7 @@ def main():
     parser.add_argument('--duration', type=int, choices=range(1, 31), default=1)
     parser.add_argument('--client-cpus')
     parser.add_argument('--peer-cpus')
+    parser.add_argument('--loss-diagnostics', action='store_true')
     args = parser.parse_args()
     if not args.workers <= args.connections <= 64 or args.connections % args.workers or not 1 <= args.streams <= 1024:
         parser.error('invalid connection/stream bounds')
@@ -200,7 +215,8 @@ def main():
                                      '--output', str(args.output / f'w{workers}-{case}'),
                                      '--workers', str(workers), '--streams', str(args.streams),
                                      '--connections', str(args.connections), '--case', case,
-                                     '--duration', str(args.duration)], check=False)
+                                     '--duration', str(args.duration),
+                                     *(['--loss-diagnostics'] if args.loss_diagnostics else [])], check=False)
             if result.returncode:
                 failed.append(dict(workers=workers, case=case, exit=result.returncode))
     (args.output / 'suite.json').write_text(json.dumps(dict(failed=failed), indent=2)+'\n')

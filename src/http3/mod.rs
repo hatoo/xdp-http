@@ -422,6 +422,7 @@ pub fn run_worker(
         service,
     )?;
     completion.finish();
+    device.report_loss_diagnostics(id, args.queue + id as u32);
     let (forwarded, dropped) = device.dispatch_stats();
     Ok(crate::Report {
         stats,

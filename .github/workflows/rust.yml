@@ -51,6 +51,7 @@ jobs:
         run: |
           set -o pipefail
           sudo env XDP_HTTP_BIN="$PWD/target/release/xdp-http" \
+            XDP_HTTP_LOSS_DIAGNOSTICS=1 \
             XDP_HTTP_H2_PYTHON="$PWD/.venv/bin/python" \
             XDP_HTTP_H3_PYTHON="$PWD/.venv/bin/python" \
             unshare --net bash scripts/smoke.sh 2>&1 | tee ci-results/af-xdp-smoke.log

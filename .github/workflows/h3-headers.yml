@@ -45,10 +45,18 @@ jobs:
             .venv/bin/python scripts/h3_header_wire.py --peer "$PWD/target/release/examples/h3-header-peer" \
               --case "$case" --output "$PWD/ci-results/oracle-$case"
           done
-      - name: Exact candidate AF_XDP final drains
+      - name: Terminal socket and namespace loss observations
+        run: |
+          python -m unittest discover -s scripts -p test_loss_diagnostics.py -v
+          sudo .venv/bin/python scripts/smoke_h3_headers.py --binary "$PWD/target/release/xdp-http" \
+            --peer "$PWD/target/release/examples/h3-header-peer" --duration 5 --loss-diagnostics \
+            --output "$PWD/ci-results/candidate"
+      - name: Independent fresh namespace diagnostic confirmation
+        if: ${{ !cancelled() }}
         run: |
           sudo .venv/bin/python scripts/smoke_h3_headers.py --binary "$PWD/target/release/xdp-http" \
-            --peer "$PWD/target/release/examples/h3-header-peer" --output "$PWD/ci-results/candidate"
+            --peer "$PWD/target/release/examples/h3-header-peer" --duration 5 --loss-diagnostics \
+            --output "$PWD/ci-results/confirmation"
       - name: Verify frozen binaries
         run: sha256sum --check ci-results/binaries.txt
       - name: Preserve all evidence including failed trials

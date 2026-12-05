@@ -4,7 +4,7 @@ use smoltcp::{
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
     time::Instant,
 };
-use std::{collections::VecDeque, io::Write};
+use std::{collections::VecDeque, io::Write, os::fd::AsRawFd};
 use xsk_rs::{
     CompQueue, FillQueue, FrameDesc, RxQueue, Socket, TxQueue, Umem,
     config::{BindFlags, SocketConfig, UmemConfig, XdpFlags},
@@ -78,6 +78,21 @@ impl XdpDevice {
             .map_or((0, 0), |d| (d.forwarded, d.dropped))
     }
 
+    /// Opt-in, terminal-only observation. Borrow the live socket without touching
+    /// any ring or frame; unsupported or short kernel results remain unknown.
+    pub fn report_loss_diagnostics(&self, worker: usize, queue: u32) {
+        if std::env::var_os("XDP_HTTP_LOSS_DIAGNOSTICS").is_some() {
+            let snapshot = SocketStatistics::read(self.rx.fd().as_raw_fd());
+            eprintln!(
+                "XDP_LOSS_DIAGNOSTICS {{\"worker\":{worker},\"queue\":{queue},\"socket\":{snapshot},\"free_tx\":{},\"pending_tx\":{},\"refill\":{},\"packets\":{}}}",
+                self.free_tx.len(),
+                self.pending_tx.len(),
+                self.refill.len(),
+                self.packets.len()
+            );
+        }
+    }
+
     /// Every TX frame has returned through the completion ring. Pending and
     /// kernel-owned frames remain unavailable until service consumes completion.
     pub fn tx_idle(&self) -> bool {
@@ -134,6 +149,102 @@ impl XdpDevice {
     }
 }
 
+struct SocketStatistics {
+    values: [Option<u64>; 6],
+    returned_bytes: Option<libc::socklen_t>,
+    errno: Option<i32>,
+}
+
+impl SocketStatistics {
+    fn read(fd: std::os::fd::RawFd) -> Self {
+        // SAFETY: every field of the UAPI structure is an integer.
+        let mut raw: libc::xdp_statistics = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of_val(&raw) as libc::socklen_t;
+        // SAFETY: fd is borrowed, raw/len are valid writable buffers. No socket
+        // ownership or UMEM/ring state is changed by this getsockopt.
+        let result = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_XDP,
+                libc::XDP_STATISTICS,
+                (&mut raw as *mut libc::xdp_statistics).cast(),
+                &mut len,
+            )
+        };
+        let errno = (result != 0).then(|| {
+            std::io::Error::last_os_error()
+                .raw_os_error()
+                .unwrap_or(libc::EIO)
+        });
+        Self::decode(raw, len, errno)
+    }
+
+    fn decode(raw: libc::xdp_statistics, len: libc::socklen_t, errno: Option<i32>) -> Self {
+        let fields = [
+            (
+                std::mem::offset_of!(libc::xdp_statistics, rx_dropped),
+                raw.rx_dropped,
+            ),
+            (
+                std::mem::offset_of!(libc::xdp_statistics, rx_invalid_descs),
+                raw.rx_invalid_descs,
+            ),
+            (
+                std::mem::offset_of!(libc::xdp_statistics, tx_invalid_descs),
+                raw.tx_invalid_descs,
+            ),
+            (
+                std::mem::offset_of!(libc::xdp_statistics, rx_ring_full),
+                raw.rx_ring_full,
+            ),
+            (
+                std::mem::offset_of!(libc::xdp_statistics, rx_fill_ring_empty_descs),
+                raw.rx_fill_ring_empty_descs,
+            ),
+            (
+                std::mem::offset_of!(libc::xdp_statistics, tx_ring_empty_descs),
+                raw.tx_ring_empty_descs,
+            ),
+        ];
+        Self {
+            values: fields.map(|(offset, value)| {
+                (errno.is_none() && offset + std::mem::size_of::<u64>() <= len as usize)
+                    .then_some(value)
+            }),
+            returned_bytes: errno.is_none().then_some(len),
+            errno,
+        }
+    }
+}
+
+impl std::fmt::Display for SocketStatistics {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        fn value<T: std::fmt::Display>(v: Option<T>) -> String {
+            v.map_or_else(|| "null".into(), |v| v.to_string())
+        }
+        write!(
+            f,
+            "{{\"returned_bytes\":{},\"errno\":{}",
+            value(self.returned_bytes),
+            value(self.errno)
+        )?;
+        for (name, counter) in [
+            "rx_dropped",
+            "rx_invalid_descs",
+            "tx_invalid_descs",
+            "rx_ring_full",
+            "rx_fill_ring_empty_descs",
+            "tx_ring_empty_descs",
+        ]
+        .into_iter()
+        .zip(self.values)
+        {
+            write!(f, ",\"{name}\":{}", value(counter))?;
+        }
+        write!(f, "}}")
+    }
+}
+
 pub struct Rx(Vec<u8>);
 impl RxToken for Rx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
@@ -177,5 +288,65 @@ impl Device for XdpDevice {
         caps.max_transmission_unit = 1514;
         caps.max_burst_size = Some(BATCH);
         caps
+    }
+}
+
+#[cfg(test)]
+mod statistics_tests {
+    use super::*;
+
+    fn raw() -> libc::xdp_statistics {
+        libc::xdp_statistics {
+            rx_dropped: 11,
+            rx_invalid_descs: 22,
+            tx_invalid_descs: 33,
+            rx_ring_full: 44,
+            rx_fill_ring_empty_descs: 55,
+            tx_ring_empty_descs: 66,
+        }
+    }
+
+    #[test]
+    fn full_and_legacy_kernel_results_preserve_available_fields() {
+        let full = SocketStatistics::decode(raw(), 48, None);
+        assert_eq!(
+            full.values,
+            [Some(11), Some(22), Some(33), Some(44), Some(55), Some(66)]
+        );
+        let old = SocketStatistics::decode(raw(), 24, None);
+        assert_eq!(old.values, [Some(11), Some(22), Some(33), None, None, None]);
+        let json: serde_json::Value = serde_json::from_str(&old.to_string()).unwrap();
+        assert_eq!(json["rx_dropped"], 11);
+        assert!(json["rx_ring_full"].is_null());
+        assert_eq!(json["returned_bytes"], 24);
+        assert!(json["errno"].is_null());
+    }
+
+    #[test]
+    fn short_or_partial_fields_are_never_reported_as_zero() {
+        for len in 0..=48 {
+            let snapshot = SocketStatistics::decode(raw(), len, None);
+            for (i, value) in snapshot.values.iter().enumerate() {
+                assert_eq!(
+                    *value,
+                    (len as usize >= (i + 1) * 8).then_some((i as u64 + 1) * 11)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn failed_syscall_has_no_valid_length_or_counters() {
+        for errno in [libc::EBADF, libc::ENOPROTOOPT, libc::EOPNOTSUPP] {
+            let snapshot = SocketStatistics::decode(raw(), 48, Some(errno));
+            assert_eq!(snapshot.values, [None; 6]);
+            let json: serde_json::Value = serde_json::from_str(&snapshot.to_string()).unwrap();
+            assert_eq!(json["errno"], errno);
+            assert!(json["returned_bytes"].is_null());
+            assert!(json["rx_dropped"].is_null());
+        }
+        let failed = SocketStatistics::read(-1);
+        assert_eq!(failed.errno, Some(libc::EBADF));
+        assert_eq!(failed.values, [None; 6]);
     }
 }
